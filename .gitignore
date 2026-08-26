@@ -32,6 +32,9 @@ backend/target/
 frontend/node_modules/
 frontend/build/
 
+# Tools
+tools/traffic-bot/node_modules/
+
 # Local application files
 local-storage/
 
@@ -48,6 +51,7 @@ NEW_LAPTOP_AI_BOOTSTRAP_PROMPT.md
 HANDOVER_DOCUMENTATION.md
 OPERATIONS_GUIDE.md
 TASK_PROGRESS.md
+LOCAL_SETUP.md
 
 # IDE
 .vscode/
