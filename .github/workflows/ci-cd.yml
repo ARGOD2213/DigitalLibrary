@@ -42,7 +42,8 @@ jobs:
           java-version: '17'
           cache: maven
 
-      # Tests use test-only configuration (src/test/resources), so no secrets are needed.
+      # Integration tests start PostgreSQL and Redis with Testcontainers (Docker is
+      # available on ubuntu-latest) and use test-only config, so no secrets are needed.
       - name: Build, test and package
         run: mvn -B --no-transfer-progress verify
 
