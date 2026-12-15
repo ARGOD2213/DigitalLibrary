@@ -419,13 +419,13 @@ token on a protected endpoint gives `401`, and a valid token with the wrong role
 #### `POST /api/otps/send`
 - **Who:** Signed in. Rate limit 10/min per IP. **Request:** `{"target":"asha@example.com","type":"REGISTRATION","channel":"EMAIL"}`
 - **Flow:** `OtpController.sendOtp()` -> `AppUserRepository.findByEmail()` -> `OtpServiceImpl.generateAndSendOtp()` -> `OtpRepository.countRecentOtps()`, `findValidOtps()`, `save()` -> `AwsNotificationService.sendEmail()` / `sendSms()`
-  1. More than 5 codes for this target in the last hour -> `401 "Too many OTP requests"` (a per-target limit on top of the per-IP limit).
+  1. 5 codes already sent to this target in the last hour -> the 6th request gets `401 "Too many OTP requests"` (a per-target limit on top of the per-IP limit).
   2. Older unused codes for the same target and type are marked used, so only the newest code works (`requestingANewCode_invalidatesThePreviousOne`).
   3. A 6-digit code from `SecureRandom`, valid 5 minutes, sent by SES / SNS (or logged in mock mode).
 - **Failure:** SES / SNS errors are caught and logged; the request still succeeds (the user can resend).
 
 #### `POST /api/otps/verify`
-- **Who:** Signed in. **Request:** `{"target":"...","type":"REGISTRATION","code":"123456"}`
+- **Who:** Signed in. Rate limit 10/min per IP. **Request:** `{"target":"...","type":"REGISTRATION","code":"123456"}`
 - **Flow:** `OtpController.verifyOtp()` -> `OtpServiceImpl.verifyOtp()` -> `OtpRepository.findValidOtpsForUpdate()` -> `save()`
   1. Load the newest valid code **with a row lock** (`SELECT ... FOR UPDATE`). No valid code -> `401`.
   2. Already 3 attempts -> the code is burned -> `401`.
