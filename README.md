@@ -58,7 +58,10 @@ flowchart LR
     end
 
     RL <-->|INCR per-minute counter| R[(Redis)]
+    JWT <-->|"MGET deny-list (logout)"| R
     S <-->|"@Cacheable catalog / plans"| R
+    S -. "EmailRequestedEvent" .-> EL[EmailAfterCommitListener<br/>AFTER_COMMIT]
+    EL --> AWS
     REPO --> PG[(PostgreSQL<br/>Flyway V1-V6)]
     AUD --> PG
     S --> AWS[S3 / SES / SNS<br/>mock by default]
@@ -75,8 +78,9 @@ flowchart LR
   `Retry-After`. If Redis is down it falls back to an in-memory bucket per instance.
 - **JwtAuthenticationFilter** (`security/`) reads `Authorization: Bearer <token>`, checks the
   signature and expiry with `JwtService`, and loads the user from the database on every request, so a
-  role change or a disabled account takes effect at once. A bad token is not an error here: the
-  request continues as anonymous and protected endpoints answer `401`.
+  role change or a disabled account takes effect at once. It also asks `AccessTokenDenylist` (Redis)
+  whether the token was logged out. A bad or logged-out token is not an error here: the request
+  continues as anonymous and protected endpoints answer `401`.
 - **SecurityConfig URL rules and `@PreAuthorize`** decide role access (`401` if anonymous, `403` if
   the role is wrong). Object-level rules ("only your own book", "only your own review") live in the
   services and throw `ForbiddenException` (`403`).
@@ -85,14 +89,16 @@ flowchart LR
 - **Services** (`service/impl/`) hold the business rules, the transaction boundaries
   (`@Transactional`), the cache annotations and the locking decisions.
 - **Repositories** (`repository/`) are Spring Data interfaces. The special ones are the row locks
-  (`findByTransactionIdForUpdate`, `findByTokenForUpdate`, `findValidOtpsForUpdate`) and the atomic counters
+  (`findByTransactionIdForUpdate`, `findByTokenForUpdate`, `findValidOtpsForUpdate`, `AppUserRepository.findByIdForUpdate`) and the atomic counters
   (`incrementViewCount`, `incrementTotalSales`).
+- **EmailAfterCommitListener** (`notification/`) sends the emails services asked for with
+  `EmailRequestedEvent`, but only after their transaction has committed (see 6.8).
 - **AuditAspect** (`audit/`) writes an `audit_logs` row after every `@Audited` controller method, for
   success and for failure.
 - **GlobalExceptionHandler** (`exception/`) turns exceptions into one JSON error shape with the right
   status code.
-- **PostgreSQL** is the only hard dependency. **Redis** is optional at runtime (cache and shared rate
-  limit). **AWS** calls are only logged while `AWS_MOCK_ENABLED=true` (the default).
+- **PostgreSQL** is the only hard dependency. **Redis** is optional at runtime (cache, shared rate
+  limit, access-token deny-list; all keep working without it). **AWS** calls are only logged while `AWS_MOCK_ENABLED=true` (the default).
 
 ---
 
@@ -128,7 +134,7 @@ backend/src/main/java/com/digitallibrary/
   security/
     JwtService.java                create / parse / validate HS256 tokens
     JwtAuthenticationFilter.java   Bearer token -> SecurityContext (user loaded from DB)
-    AccessTokenDenylist.java       Redis deny-list of logged-out access tokens (jti + TTL), fail-open by default
+    AccessTokenDenylist.java       Redis deny-list: logged-out jti + logout-all cutoff per user, fail-open by default
     CustomUserDetailsService.java  loads a user by email for Spring Security
   service/                         interfaces (what the app can do)
   service/impl/                    implementations (how): AuthServiceImpl, BookServiceImpl,
