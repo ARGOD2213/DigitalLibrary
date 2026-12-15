@@ -53,6 +53,15 @@ token and is treated as a replay, so the family is revoked
 a production variant could allow a few seconds of grace by returning the already
 issued successor instead.
 
+**How does the React app handle an expired access token?**
+`frontend/src/api/axios.js` has a response interceptor. On a 401 it calls
+`/api/auth/refresh` once, saves the new tokens and replays the call. While one refresh
+is running, other 401s in the same tab wait in `failedQueue` instead of starting their
+own refresh, so the backend never sees the same refresh token twice from one tab. If the
+refresh fails, tokens are cleared and the user goes to `/login`. Proved by
+`src/__tests__/axiosInterceptors.test.js`. Two different tabs can still race (see the
+answer above).
+
 **Why revoke the family and not all of the user's tokens?**
 A replay proves one session's token leaked, not the user's password. Other devices
 keep working (`reuseInOneFamily_doesNotLogOutOtherDevices`). `/api/auth/logout-all`

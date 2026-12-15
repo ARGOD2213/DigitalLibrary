@@ -33,8 +33,8 @@ Short interview Q&A: [docs/INTERVIEW-NOTES.md](docs/INTERVIEW-NOTES.md).
 | Cross-cutting | Spring AOP | `@Audited` audit trail |
 | AI | Spring AI + Google Gemini (admin only) | `POST /api/admin/ai/ask` |
 | Cloud | AWS S3 (pre-signed URLs), SES (email), SNS (SMS), all mockable | files and notifications |
-| Frontend | React 18, MUI, nginx | single-page app |
-| Tests | JUnit 5, MockMvc, Testcontainers (real PostgreSQL + Redis), AssertJ, JaCoCo | 109 backend tests |
+| Frontend | React 18, React Router 7, axios 1.22, MUI, nginx | single-page app (see 6.7) |
+| Tests | JUnit 5, MockMvc, Testcontainers (real PostgreSQL + Redis), AssertJ, JaCoCo; Jest (from react-scripts) | 109 backend tests, 7 frontend tests |
 | Delivery | Docker, docker compose, GitHub Actions | build, test, images |
 
 ---
@@ -142,9 +142,13 @@ backend/src/test/java/com/digitallibrary/
   BaseIntegrationTest.java         starts PostgreSQL + Redis containers, cleans tables per test
   ai/ auth/ catalog/ concurrency/ engagement/ otp/ ratelimit/ resilience/ security/ subscription/ vendor/ web/
 frontend/                          React app (served by nginx in Docker)
+  src/api/axios.js                 shared axios instance: adds the JWT, refreshes once on 401
+  src/context/AuthContext.jsx      login / logout / register, keeps the user in localStorage
+  src/components/common/ProtectedRoute.jsx   sends logged-out users to /login, wrong role to /unauthorized
+  src/__tests__/                   Jest tests for the interceptor and ProtectedRoute
 tools/traffic-bot/                 local traffic generator (node --test)
 docker-compose.yml                 postgres, redis, backend, frontend
-.github/workflows/ci-cd.yml        CI: mvn verify, frontend build, tool tests; manual deploy
+.github/workflows/ci-cd.yml        CI: mvn verify, frontend tests + build, tool tests; manual deploy
 ```
 
 **Layering rule:** `Controller -> Service -> Repository -> table`. Two controllers use a repository
@@ -624,6 +628,36 @@ All settings live in `application.properties` and can be overridden with environ
 | `SEED_DEMO_DATA` | `true` | demo accounts with public passwords; disable wherever real users exist |
 | `APP_CORS_ALLOWED_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | browser origins allowed to call the API |
 
+### 6.7 Frontend (React)
+The React app talks to the API only through one axios instance, `frontend/src/api/axios.js`
+(`baseURL` = `REACT_APP_API_BASE_URL` or `/api`).
+
+| Piece | File | What it does |
+|---|---|---|
+| Request interceptor | `src/api/axios.js` | reads `accessToken` from `localStorage` and adds `Authorization: Bearer <token>` to every call |
+| Response interceptor | `src/api/axios.js` | on a 401 it calls `POST /api/auth/refresh` once, saves the new access and refresh tokens, and replays the failed call |
+| Auth state | `src/context/AuthContext.jsx` | `login()`, `logout()`, `register()`; `isAuthenticated` is true when a `user` is stored |
+| Route guard | `src/components/common/ProtectedRoute.jsx` | used as a layout route in `App.js`: no user -> `/login`, role not in `allowedRoles` -> `/unauthorized`, else renders the page |
+
+**Refresh flow, step by step**
+1. A call comes back 401 and its config has no `_retry` flag yet.
+2. If a refresh is already running (`isRefreshing`), the call waits in `failedQueue` and is replayed
+   with the new token when the refresh finishes. So ten parallel 401s in one tab cause **one**
+   refresh call. This matters because the backend treats a reused refresh token as theft and revokes
+   the whole family (see `POST /api/auth/refresh`).
+3. Otherwise it marks the call `_retry = true` (so a second 401 does not loop), sends the refresh with
+   plain `axios` (not `api`, so the refresh itself does not go through this interceptor), stores the
+   new tokens and replays the call.
+4. No refresh token, or the refresh fails -> the queued calls are rejected, tokens and `user` are
+   removed from `localStorage`, and the browser goes to `/login`.
+
+**Security note:** `ProtectedRoute` only hides pages; the real check is the backend (401 / 403). The UI
+never decides what data a user may see.
+
+**Dependencies:** `axios` 1.22, `react-router-dom` 7.18.7 (pulls `react-router` 7.18.7) and
+`follow-redirects` 1.16.3 are on patched versions; `npm audit --omit=dev --audit-level=high` reports 0
+vulnerabilities and CI fails if a high or critical runtime advisory appears.
+
 ---
 
 ## 7. How to run and how to test
@@ -679,10 +713,27 @@ depends on them: `FOR UPDATE`, unique and partial indexes, Lua scripts, TTLs. Co
 | `vendor/VendorOnboardingIntegrationTest` | onboarding flow, duplicate application 409, commission rate validation |
 | `engagement/EngagementIntegrationTest` | reviews and favourites basic flow |
 
-CI (`.github/workflows/ci-cd.yml`) runs `mvn -B verify` (no secrets needed), the frontend build and the
+Frontend tests (Jest + jsdom, the runner that ships with `react-scripts`; no extra test library):
+```bash
+cd frontend
+npm ci --legacy-peer-deps
+npm run test:ci    # react-scripts test --watchAll=false
+```
+
+| Test file | What it proves |
+|---|---|
+| `src/__tests__/axiosInterceptors.test.js` | the stored access token is sent as `Bearer`; no header when logged out; a 401 triggers one refresh, saves the new tokens and replays the call; two parallel 401s share a single refresh |
+| `src/__tests__/ProtectedRoute.test.jsx` | logged out -> `/login`; wrong role -> `/unauthorized`; allowed role sees the page |
+
+The tests replace axios's network adapter with a fake function, so no backend is needed.
+`src/setupTests.js` adds Node's `TextEncoder` (react-router 7 needs it and the jsdom in
+`react-scripts` 5 lacks it), and `package.json` maps `react-router/dom` to its CommonJS file because
+the Jest 27 inside `react-scripts` does not read package `exports`.
+
+CI (`.github/workflows/ci-cd.yml`) runs `mvn -B verify` (no secrets needed), the frontend tests (`npm run test:ci`) and build, and the
 traffic-bot tests on pushes to `main`, `develop` and `upgrade/**` branches and on pull requests to `main`. Image build and EC2 deploy run only when started by
 hand on `main`. On pushes a dependency-audit job also runs: OWASP Dependency-Check for the backend (only
-when an `NVD_API_KEY` secret exists) and `npm audit --omit=dev --audit-level=critical` for the
+when an `NVD_API_KEY` secret exists) and `npm audit --omit=dev --audit-level=high` for the
 frontend. Only runtime packages are audited because `react-scripts` and its dev server are build
 tools (`devDependencies`); nginx serves the compiled files.
 
@@ -709,7 +760,11 @@ tools (`devDependencies`); nginx serves the compiled files.
   during a Redis outage each instance enforces its own budget (N instances = N x limit).
 - **Cache stampede** is not handled; **open-in-view** is left at Spring's default.
 - **`authors`, `categories`, `book_files`, `notifications` tables are unused** (planned features).
-- **Frontend runtime packages have open high-severity advisories** (`axios`, `follow-redirects`,
-  `react-router`); the CI audit fails only on critical ones. Upgrading them is the next dependency task.
+- **Frontend tokens live in `localStorage`**, so an XSS bug could read them; an httpOnly cookie for
+  the refresh token would be safer. The single-refresh queue works per browser tab only: two tabs
+  refreshing at the same moment can still trip the backend's reuse detection and log the user out.
+- **Frontend tests are few** (interceptor and route guard only); pages and forms have no tests.
+- **Build-tool advisories remain:** `react-scripts` 5 (a devDependency) still pulls old packages with
+  advisories. They do not reach the static files nginx serves, which is why CI audits with `--omit=dev`.
 - **The AI endpoint** has no per-user quota and no retrieval; it sends the prompt straight to Gemini for
   admins.
