@@ -161,7 +161,9 @@ Lists take `page`, `size` and sort, and the repository returns a Spring Data `Pa
 
 In this repo: `BookController` (`page` default 0, `size` default 12) -> `BookServiceImpl.getAllBooks` with
 `PageRequest.of(...)` and `resolveSortField`; `PageResponse.fromPage`; `PaymentRepository.findByUserId(Long, Pageable)`.
-Not in this repo: a maximum page size cap.
+Page-size cap: `PageSizeLimitInterceptor` (registered in `WebMvcConfig` for `/api/**`) rejects `size` above
+`app.pagination.max-page-size` (default 100), below 1 or not a number with 400, so nobody can load a whole table
+in one request. Test: `PageSizeLimitIntegrationTest.sizeAboveTheLimit_isRejectedWith400`.
 
 ### How do you find duplicate records?
 In SQL I group by the business key and keep groups with `HAVING COUNT(*) > 1`. To stop new duplicates I add
@@ -208,7 +210,12 @@ must be serialised, like the same webhook arriving twice.
 In this repo: pessimistic locks - `findByTransactionIdForUpdate`, `RefreshTokenRepository.findByTokenForUpdate`,
 `BookRepository.findByIdForUpdate`, `OtpRepository.findValidOtpsForUpdate`. Counters use atomic
 `UPDATE ... SET total_sales = total_sales + 1`, and `Book` has `@DynamicUpdate` (`BookCounterLostUpdateIntegrationTest`).
-Not in this repo: `@Version` optimistic locking (the handler for `ObjectOptimisticLockingFailureException` exists in `GlobalExceptionHandler.handleConflict`, but no entity uses it).
+Optimistic locking: `Book.version` is a `@Version` column (`V7__book_version.sql`, `BIGINT NOT NULL DEFAULT 0`).
+`PUT /api/books/{id}` takes the `version` the client read; `BookServiceImpl.rejectStaleVersion` refuses a stale one,
+and Hibernate's `WHERE version = ?` catches two saves at the same instant. Both end in
+`ObjectOptimisticLockingFailureException` -> `GlobalExceptionHandler.handleOptimisticLock` -> 409 "reload and try again".
+I chose optimistic here because two edits of one book rarely collide. Test:
+`BookOptimisticLockIntegrationTest.twoUpdatesWithTheSameVersion_secondOneGets409`.
 
 ### Filters vs interceptors
 A servlet filter runs before Spring MVC, on every request, and works with raw request/response - right for
@@ -216,7 +223,9 @@ security and rate limiting. An interceptor runs inside Spring MVC around a known
 AOP goes one level deeper, around bean methods.
 
 In this repo: filters - `JwtAuthenticationFilter` and `RateLimitFilter` (both `OncePerRequestFilter`).
-Not in this repo: a `HandlerInterceptor`; cross-cutting method logic uses AOP instead (`AuditAspect`).
+Interceptor - `PageSizeLimitInterceptor` (a `HandlerInterceptor`, registered in `WebMvcConfig`) checks the `size`
+parameter of list endpoints; it throws inside Spring MVC, so `GlobalExceptionHandler` turns it into a normal 400.
+Cross-cutting method logic uses AOP (`AuditAspect`).
 
 ### AOP audit logging
 I mark controller methods with `@Audited`, and an aspect writes an audit row after success or failure with the

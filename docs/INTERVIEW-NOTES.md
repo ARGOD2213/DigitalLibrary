@@ -166,7 +166,19 @@ It could: Hibernate's default UPDATE contains every column, so saving a book loa
 before other users' increments (for example to store a new average rating) would
 write the stale `view_count` back. `Book` has `@DynamicUpdate`, so the UPDATE only
 contains the columns that changed (`BookCounterLostUpdateIntegrationTest` fails
-without it). `@Version` would be the stricter alternative; it is not used.
+without it). `Book` also has a `@Version` column now, but the counter updates are bulk
+JPQL queries that do not touch it, so readers never cause a version conflict.
+
+**Two vendors/admins edit the same book at once - who wins?**
+The first save. `PUT /api/books/{id}` takes the `version` from the last GET; if the book
+changed since then, `BookServiceImpl.rejectStaleVersion` throws
+`ObjectOptimisticLockingFailureException` and `GlobalExceptionHandler.handleOptimisticLock`
+returns 409 "reload and try again". Two saves at the very same instant are caught by
+Hibernate's `UPDATE ... WHERE version = ?` (`BookOptimisticLockIntegrationTest`).
+
+**Can a client ask for a million rows in one page?**
+No. `PageSizeLimitInterceptor` rejects `size` above `app.pagination.max-page-size`
+(default 100) with 400 on every `/api/**` list endpoint (`PageSizeLimitIntegrationTest`).
 
 **What is the MOCK gateway?**
 A demo path: checkout completes instantly and paid subscription plans activate
@@ -365,7 +377,7 @@ go to a queue.
 ## Known gaps (honest answers)
 
 - No real Stripe/Razorpay checkout-session creation; MOCK gateway is the demo path.
-- Checkout without an Idempotency-Key is protected only by the 60-second same-cart window; no `@Version` optimistic locking anywhere.
+- Checkout without an Idempotency-Key is protected only by the 60-second same-cart window. Optimistic locking (`@Version`) covers book edits only, and only when the client sends `version`.
 - Access-token revocation depends on Redis: while Redis is down the deny-list is skipped
   (fail-open by default); the logout-all cutoff has one-second precision.
 - Emails are sent after commit but with no retry: an SES failure after commit loses

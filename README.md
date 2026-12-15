@@ -117,6 +117,7 @@ backend/src/main/java/com/digitallibrary/
     SecurityConfig.java            filter chain, URL rules, CORS, 401/403 JSON handlers, BCrypt
     CacheConfig.java               Redis TTL per cache + fail-open cache error handler
     AwsConfig.java                 S3 client and presigner beans
+    WebMvcConfig.java              registers PageSizeLimitInterceptor for /api/**
   controller/                      one class per area, HTTP only (see section 5)
   dto/                             request/response classes; ApiResponse is the common JSON envelope
   entity/                          JPA entities, one per table
@@ -146,6 +147,7 @@ backend/src/main/java/com/digitallibrary/
     LocalFileStorageService.java   local folder, served by FileController
   web/
     ClientIpResolver.java          trusted client IP for rate limiting and audit
+    PageSizeLimitInterceptor.java  rejects list requests with size > app.pagination.max-page-size (400)
 backend/src/main/resources/
   application.properties           all settings, overridable with environment variables
   db/migration/V1..V6              Flyway SQL migrations (the schema lives here, not in Hibernate)
@@ -171,7 +173,7 @@ directly: `AuditLogController` (read-only paged queries, nothing to put in a ser
 ## 4. Database
 
 The schema is owned by **Flyway**: `V1__init_schema.sql`, `V2__refresh_token_families.sql`,
-`V3__duplicate_guards.sql`, `V4__unique_book_isbn.sql`, `V5__checkout_idempotency_key.sql`, `V6__checkout_cart_fingerprint.sql`. Hibernate runs with `ddl-auto=validate`, so if an entity and a migration
+`V3__duplicate_guards.sql`, `V4__unique_book_isbn.sql`, `V5__checkout_idempotency_key.sql`, `V6__checkout_cart_fingerprint.sql`, `V7__book_version.sql`. Hibernate runs with `ddl-auto=validate`, so if an entity and a migration
 disagree, the app (and the test suite) fails at startup instead of silently changing the schema.
 
 ### 4.1 Tables the code uses
@@ -182,7 +184,7 @@ disagree, the app (and the test suite) fails at startup instead of silently chan
 | `refresh_tokens` | `token` (SHA-256 hash), `family_id`, `revoked`, `revoked_reason`, `expires_at`, `replaced_by_token` | `UNIQUE(token)`, `idx_refresh_tokens_family`, `idx_refresh_tokens_user`, FK `user_id ON DELETE CASCADE` | Only the hash is stored, so a DB leak gives no usable tokens. `family_id` groups the rotations of one login so reuse revokes the whole family; the indexes make "revoke family" and "revoke all of a user's" fast. |
 | `otps` | `target`, `type`, `code`, `attempt_count`, `is_used`, `expires_at` | `idx_otps_target_type` (V3) | `attempt_count` limits guessing to 3; `is_used` makes a code single use; the index serves the verify and "5 per hour" queries. |
 | `vendor_profiles` | `user_id`, `store_name`, `commission_rate`, `status` | `UNIQUE(user_id)` | One vendor profile per user, so a double-submitted application cannot create two. |
-| `books` | `title`, `author_name`, `category_name`, `isbn`, `price`, `is_published`, `status`, `uploaded_by_user_id`, `vendor_profile_id`, `view_count`, `total_sales`, `average_rating`, `deleted_at` | **`uk_books_isbn`** = `UNIQUE(isbn) WHERE isbn IS NOT NULL AND isbn <> ''` (V4), `idx_books_vendor`, `idx_books_status` (and `idx_books_author` / `idx_books_category` on the unused `author_id` / `category_id`) | One book per ISBN even when two creates race; books without an ISBN are not restricted. `deleted_at` is the soft delete (orders and reviews still point to the row). `uploaded_by_user_id` / `vendor_profile_id` are the ownership used by "only your own book". Counters are only changed with atomic `UPDATE ... SET x = x + 1`. |
+| `books` | `title`, `author_name`, `category_name`, `isbn`, `price`, `is_published`, `status`, `uploaded_by_user_id`, `vendor_profile_id`, `view_count`, `total_sales`, `average_rating`, `deleted_at`, `version` | **`uk_books_isbn`** = `UNIQUE(isbn) WHERE isbn IS NOT NULL AND isbn <> ''` (V4), `idx_books_vendor`, `idx_books_status` (and `idx_books_author` / `idx_books_category` on the unused `author_id` / `category_id`) | One book per ISBN even when two creates race; books without an ISBN are not restricted. `deleted_at` is the soft delete (orders and reviews still point to the row). `uploaded_by_user_id` / `vendor_profile_id` are the ownership used by "only your own book". Counters are only changed with atomic `UPDATE ... SET x = x + 1`. `version` (V7, `BIGINT NOT NULL DEFAULT 0`) is the `@Version` optimistic lock that rejects a stale edit with 409. |
 | `orders` | `order_number`, `user_id`, `total_amount`, `platform_fee`, `status` | `UNIQUE(order_number)`, `idx_orders_user` | `status` goes PENDING -> PAID / FAILED. A PAID order containing a book is what entitles a buyer to read it. |
 | `order_items` | `order_id`, `book_id`, `vendor_profile_id`, `price`, `vendor_earning`, `platform_commission` | FK `order_id ON DELETE CASCADE` | One row per book in the order; keeps the money split at the moment of sale. |
 | `payments` | `transaction_id`, `payment_gateway`, `amount`, `status`, `order_id`, `idempotency_key`, `cart_fingerprint` | `UNIQUE(transaction_id)`, **`uk_payments_user_idempotency_key`** = `UNIQUE(user_id, idempotency_key) WHERE idempotency_key IS NOT NULL` (V5), `idx_payments_user_cart_fingerprint` = `(user_id, cart_fingerprint, created_at)` (V6), `idx_payments_user` | `transaction_id` is the idempotency key for webhooks; the row is locked with `SELECT ... FOR UPDATE` while a webhook is processed. `idempotency_key` is the client's key for checkout, so a retried "Buy" cannot create a second order. `cart_fingerprint` (SHA-256 of sorted book ids + gateway) finds a double submit from a client that sent no key; the index makes that "same cart in the last 60 s" lookup cheap. |
@@ -210,7 +212,8 @@ as text.
 | Saving one field of a stale entity overwrites others | `@DynamicUpdate` on `Book`: the UPDATE contains only changed columns | `entity/Book.java` |
 | An exception must not undo a security write | `@Transactional(noRollbackFor = AuthenticationException.class)` | `RefreshTokenServiceImpl.rotateRefreshToken`, `OtpServiceImpl.verifyOtp` |
 | Deleting data that other rows reference | Soft delete (`deleted_at`) | `BookServiceImpl.deleteBook` |
-| Optimistic locking (`@Version`) | **Not used.** The handler maps `ObjectOptimisticLockingFailureException` to 409 in case it is added | - |
+| Two people editing the same book from stale copies | Optimistic locking: `@Version` on `Book` + the client sends the version it read; a stale one gets `409` | `Book.version`, `BookServiceImpl.rejectStaleVersion`, `GlobalExceptionHandler.handleOptimisticLock` (`BookOptimisticLockIntegrationTest`) |
+| A client asking for a huge page (`size=1000000`) | Page-size cap: `size` above `app.pagination.max-page-size` (100) gets `400` | `PageSizeLimitInterceptor`, `WebMvcConfig` (`PageSizeLimitIntegrationTest`) |
 
 ---
 
@@ -299,13 +302,14 @@ token on a protected endpoint gives `401`, and a valid token with the wrong role
 ### 5.2 Catalog: `BookController` -> `BookServiceImpl`
 
 #### `GET /api/books`
-- **Who:** Public. **Query:** `page=0`, `size=12`, `sortBy=title|author|category|price|rating|sales|views|created`, `sortDirection=asc|desc`.
+- **Who:** Public. **Query:** `page=0`, `size=12` (max 100, see "Page-size cap" below), `sortBy=title|author|category|price|rating|sales|views|created`, `sortDirection=asc|desc`.
 - **Response `200`:** page of `BookResponse` (`id, title, author, category, price, free, published, averageRating, viewCount, totalSales, ...`).
 - **Flow:** `BookController.getAllBooks()` -> `BookServiceImpl.getAllBooks()` (`@Cacheable("bookCatalog")`) -> `BookRepository.findByDeletedAtIsNullAndPublishedTrue()`
   1. Cache key = `page:size:sortBy:sortDirection`. A hit is served from Redis with no SQL.
   2. On a miss, query published, non-deleted books. `resolveSortField()` maps the public sort name to a field; unknown names fall back to `title`, so callers cannot sort by arbitrary columns.
 - **Caching:** TTL 5 minutes (`app.cache.books-ttl`). Every book write evicts the whole cache (`allEntries = true`), so a deleted or unpublished book disappears on the next read (`unpublish_evictsCatalog_soBookDisappearsImmediately`). Counters such as `viewCount` in a cached page can be up to one TTL old.
 - **Failure:** Redis down -> `CacheConfig.LoggingCacheErrorHandler` logs it and the query goes to PostgreSQL (`catalogStillServed_fromDatabase_whenRedisIsDown`).
+- **Page-size cap:** before the controller runs, `PageSizeLimitInterceptor.preHandle()` reads `size`; above `app.pagination.max-page-size` (default 100, env `APP_MAX_PAGE_SIZE`), below 1 or not a number -> `IllegalArgumentException` -> `400` `"Page size must be between 1 and 100"`. It is registered for all `/api/**` paths in `WebMvcConfig`, so every list endpoint (search, reviews, orders, audit logs, vendor lists) gets the same limit. Why: one request with `size=1000000` would load the whole table into memory. The controllers take `size` as a plain `@RequestParam int`, not a `Pageable`, which is why `spring.data.web.pageable.max-page-size` would not apply (`PageSizeLimitIntegrationTest`).
 
 #### `GET /api/books/search?keyword=spring`
 - **Who:** Public. **Query:** `keyword`, `page`, `size`.
@@ -344,9 +348,10 @@ token on a protected endpoint gives `401`, and a valid token with the wrong role
 
 #### `PUT /api/books/{id}`
 - **Who:** Vendor (own books only) / Admin (any). Audited as `BOOK_UPDATE`.
-- **Flow:** `BookController.updateBook()` -> `BookServiceImpl.updateBook()` -> `findBookOrThrow()` -> `assertCanModify()` -> `checkDuplicateIsbn(isbn, id)` -> `save()`; `@CacheEvict`
+- **Request:** `BookRequest` as for create, plus optional `"version": 3` = the `version` the client got from `GET /api/books/{id}` (every `BookResponse` carries it).
+- **Flow:** `BookController.updateBook()` -> `BookServiceImpl.updateBook()` -> `findBookOrThrow()` -> `assertCanModify()` -> `rejectStaleVersion()` -> `checkDuplicateIsbn(isbn, id)` -> `saveAndFlush()`; `@CacheEvict`
 - **Security (ownership):** the URL rule only says "vendors may PUT books". `assertCanModify()` adds "only your own": the caller must be admin, the uploader, or the user behind the book's vendor profile. Otherwise `403`, and the audit aspect records a `FAILURE` row with the actor and book id (`otherVendor_cannotUpdate_publishOrUnpublish_isForbidden`, `forbiddenAttempt_isAuditedAsFailure`). Reader -> `403`, anonymous -> `401`, unknown id -> `404`.
-- **Concurrency:** last write wins (no `@Version`); acceptable because a book has one owner editing it.
+- **Concurrency (optimistic locking):** `Book.version` is a `@Version` column (V7). Two editors load version 3; the first save succeeds and the row becomes version 4; the second still sends 3, so `rejectStaleVersion()` throws `ObjectOptimisticLockingFailureException` and `GlobalExceptionHandler.handleOptimisticLock()` returns `409` "This record was changed by someone else since you loaded it. Reload it and try again." The row keeps the first edit (`BookOptimisticLockIntegrationTest.twoUpdatesWithTheSameVersion_secondOneGets409`). If two requests with the same correct version run at the exact same moment, both pass the check, but Hibernate's `UPDATE ... WHERE id = ? AND version = ?` matches 0 rows for the second one and throws the same exception -> `409`. `saveAndFlush()` runs the UPDATE inside the method so the response already shows the new version. Optimistic (not pessimistic) because edits of one book rarely collide, so nobody should wait on a lock. The atomic counter updates (`incrementViewCount`, `incrementTotalSales`) do not change `version`, so readers never cause a conflict. Without `version` in the body the check is skipped and last write wins (kept for older clients).
 - **Transaction:** one `@Transactional`; an exception leaves the row unchanged.
 
 #### `PATCH /api/books/{id}/publish` and `PATCH /api/books/{id}/unpublish`
@@ -603,7 +608,7 @@ token on a protected endpoint gives `401`, and a valid token with the wrong role
 `AuthenticationException` / `BadCredentialsException` / `DisabledException` 401, `ForbiddenException` 403,
 `IllegalArgumentException` 400, validation errors 400 with a field -> message map, malformed JSON /
 missing parameters / wrong types 400, file too large 413, wrong method 405, unknown path 404,
-`DataIntegrityViolationException` (unique constraint) and `ObjectOptimisticLockingFailureException` 409,
+`DataIntegrityViolationException` (unique constraint) 409, `ObjectOptimisticLockingFailureException` 409 with a "reload and try again" message (`handleOptimisticLock`), page size over the cap 400,
 anything else 500 with a generic message (the stack trace is only logged, never returned).
 
 ### 6.3 Caching
@@ -651,6 +656,7 @@ All settings live in `application.properties` and can be overridden with environ
 | `GOOGLE_GENAI_API_KEY` | empty | enables the admin AI endpoint; empty = AI endpoint off, the rest of the app starts normally (`OptionalAiKeyEnvironmentPostProcessor`) |
 | `SEED_DEMO_DATA` | `true` | demo accounts with public passwords; disable wherever real users exist |
 | `CHECKOUT_DUPLICATE_WINDOW_SECONDS` | `60` | without an Idempotency-Key, the same cart again within this time returns the first payment |
+| `APP_MAX_PAGE_SIZE` | `100` | largest `size` a list endpoint accepts (`app.pagination.max-page-size`); bigger -> 400 |
 | `APP_CORS_ALLOWED_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | browser origins allowed to call the API |
 
 ### 6.7 Frontend (React)
@@ -751,6 +757,8 @@ depends on them: `FOR UPDATE`, unique and partial indexes, Lua scripts, TTLs. Co
 | `concurrency/CheckoutIdempotencyIntegrationTest` | same Idempotency-Key = one order and the same payment, also under parallel double clicks; keys are per user; without a key the same cart within 60 s (also 6 parallel submits) = one order, different cart / after the window / after a failure = new order |
 | `concurrency/ReviewAverageIntegrationTest` | two simultaneous reviews both count in the average; deleting the last review resets it to 0 |
 | `concurrency/BookCounterLostUpdateIntegrationTest` | counters do not lose concurrent increments; readers can save progress |
+| `concurrency/BookOptimisticLockIntegrationTest` | two book edits with the same `version`: first 200 (version becomes 1), second 409 and the first edit is kept |
+| `web/PageSizeLimitIntegrationTest` | `size=100` accepted; `size=101`, `size=1000000`, `0` and `abc` -> 400 |
 | `otp/OtpServiceIntegrationTest` | single use, 3-attempt lock (also under parallel guesses), newest code only, 5 per hour |
 | `ratelimit/RateLimitFilterTest`, `web/ClientIpResolverTest` | 429 + Retry-After, stricter auth budget, health / webhook not limited, spoofed XFF ignored |
 | `ratelimit/RedisFallbackRateLimiterIntegrationTest` | Redis counter shared across instances; fallback still limits when Redis is down |
@@ -794,7 +802,7 @@ tools (`devDependencies`); nginx serves the compiled files.
   is protected only against the same cart within `app.checkout.duplicate-window-seconds`; a user who
   really wants to buy the same cart twice within a minute gets the first payment back. A retry with a
   used key is not compared with the first request's body.
-- **No optimistic locking (`@Version`).** Concurrent edits of the same book: last write wins.
+- **Optimistic locking covers book edits only.** `PUT /api/books/{id}` checks `version` only when the client sends it (otherwise last write wins), and publish / unpublish / delete do not take a version. The frontend does not send `version` yet. Other entities have no `@Version`.
 - **Access-token revocation needs Redis.** While Redis is down the deny-list is not checked (fail-open,
   configurable); it retries Redis every 30 seconds. The logout-all cutoff has one-second precision
   (JWT `iat`). Each authenticated request costs one extra Redis `MGET`.
