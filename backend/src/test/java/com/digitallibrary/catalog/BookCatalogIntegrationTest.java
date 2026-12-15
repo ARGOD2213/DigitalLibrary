@@ -36,6 +36,18 @@ public class BookCatalogIntegrationTest extends BaseIntegrationTest {
     }
 
     @Test
+    void searchBooks_ShouldNotReturnUnpublishedDrafts() throws Exception {
+        createBook("Spring Boot Published", "Technology", true);
+        createBook("Spring Boot Secret Draft", "Technology", false);
+
+        mockMvc.perform(get("/api/books/search")
+                        .param("keyword", "Spring Boot"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.content.length()").value(1))
+                .andExpect(jsonPath("$.data.content[0].title").value("Spring Boot Published"));
+    }
+
+    @Test
     void togglePublish_WithAdminUser_ShouldUpdateStatus() throws Exception {
         Book draftBook = createBook("Draft Book", "Technology", false);
         AppUser admin = createUser("admin@library.com", "ROLE_ADMIN");

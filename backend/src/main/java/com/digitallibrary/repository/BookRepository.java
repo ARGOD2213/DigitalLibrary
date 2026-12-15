@@ -33,8 +33,11 @@ public interface BookRepository extends JpaRepository<Book, Long> {
     @Query("UPDATE Book b SET b.totalSales = b.totalSales + 1 WHERE b.id = :id")
     int incrementTotalSales(@Param("id") Long id);
 
-    /** Case-insensitive LIKE search over title, author, category, ISBN and tags (non-deleted only). */
-    @Query("SELECT b FROM Book b WHERE b.deletedAt IS NULL AND "
+    /**
+     * Case-insensitive LIKE search over title, author, category, ISBN and tags.
+     * Public endpoint, so only published, non-deleted books are returned (drafts stay hidden).
+     */
+    @Query("SELECT b FROM Book b WHERE b.deletedAt IS NULL AND b.published = true AND "
             + "(LOWER(b.title) LIKE LOWER(CONCAT('%', :keyword, '%')) OR "
             + " LOWER(b.authorName) LIKE LOWER(CONCAT('%', :keyword, '%')) OR "
             + " LOWER(b.categoryName) LIKE LOWER(CONCAT('%', :keyword, '%')) OR "
