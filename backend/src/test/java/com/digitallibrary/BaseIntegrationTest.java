@@ -10,7 +10,11 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.data.redis.core.RedisCallback;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
+import java.util.List;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.containers.GenericContainer;
@@ -31,7 +35,7 @@ import org.springframework.test.web.servlet.MockMvc;
 @ActiveProfiles("test")
 public abstract class BaseIntegrationTest {
 
-    protected static final PostgreSQLContainer<?> POSTGRES =
+    public static final PostgreSQLContainer<?> POSTGRES =
             new PostgreSQLContainer<>(DockerImageName.parse("postgres:16-alpine"));
 
     @SuppressWarnings("resource")
@@ -64,21 +68,29 @@ public abstract class BaseIntegrationTest {
     @Autowired protected PasswordEncoder passwordEncoder;
     @Autowired protected JwtService jwtService;
 
+    @Autowired protected JdbcTemplate jdbcTemplate;
+    @Autowired protected StringRedisTemplate redisTemplate;
+
+    /** Every test starts from empty tables and an empty Redis (cache entries, rate-limit counters). */
     @BeforeEach
-    void cleanDatabase() {
-        reviewRepository.deleteAll();
-        favoriteRepository.deleteAll();
-        readingHistoryRepository.deleteAll();
-        refreshTokenRepository.deleteAll();
-        auditLogRepository.deleteAll();
-        paymentRepository.deleteAll();
-        bookRepository.deleteAll();
-        appUserRepository.deleteAll();
+    void resetState() {
+        List<String> tables = jdbcTemplate.queryForList(
+                "SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename <> 'flyway_schema_history'",
+                String.class);
+        jdbcTemplate.execute("TRUNCATE TABLE " + String.join(", ", tables) + " RESTART IDENTITY CASCADE");
+        try {
+            redisTemplate.execute((RedisCallback<Object>) connection -> {
+                connection.serverCommands().flushAll();
+                return null;
+            });
+        } catch (RuntimeException ignored) {
+            // Redis-outage tests deliberately point at an unreachable Redis.
+        }
     }
 
     protected AppUser createUser(String email, String roleStr) {
         AppUser user = new AppUser();
-        user.setUsername(email.split("@")[0] + "_" + System.currentTimeMillis());
+        user.setUsername(email.split("@")[0] + "_" + System.nanoTime());
         user.setEmail(email);
         user.setPassword(passwordEncoder.encode("Test@1234"));
         user.setFullName("Test User");
@@ -105,6 +117,16 @@ public abstract class BaseIntegrationTest {
         book.setPublished(published);
         book.setStatus(published ? "PUBLISHED" : "DRAFT");
         book.setFree(true);
+        return bookRepository.save(book);
+    }
+
+    protected Book createOwnedBook(String title, AppUser owner, java.math.BigDecimal price) {
+        Book book = new Book(title, "Test Author", "Technology", null, 100);
+        book.setPublished(true);
+        book.setStatus("PUBLISHED");
+        book.setFree(price.signum() == 0);
+        book.setPrice(price);
+        book.setUploadedByUserId(owner.getId());
         return bookRepository.save(book);
     }
 }

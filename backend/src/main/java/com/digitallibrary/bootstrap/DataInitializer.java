@@ -7,11 +7,18 @@ import com.digitallibrary.repository.AppUserRepository;
 import com.digitallibrary.repository.BookRepository;
 import org.springframework.boot.CommandLineRunner;
 import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
 
+/**
+ * Seeds demo accounts and books for local development and the public demo.
+ * Disable with SEED_DEMO_DATA=false in any environment holding real users: the demo
+ * passwords are public.
+ */
 @Component
+@ConditionalOnProperty(name = "app.seed-demo-data", havingValue = "true", matchIfMissing = true)
 public class DataInitializer implements CommandLineRunner {
 
     private final AppUserRepository appUserRepository;

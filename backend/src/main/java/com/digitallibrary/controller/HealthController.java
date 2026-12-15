@@ -39,27 +39,30 @@ public class HealthController {
             jdbcTemplate.queryForObject("SELECT 1", Integer.class);
             status.put("database", "UP");
         } catch (Exception e) {
-            status.put("database", "DOWN: " + e.getMessage());
+            status.put("database", "DOWN");
         }
 
         // ── Redis check ───────────────────────────────────────────────────────
         if (redisTemplate != null) {
-            try {
-                String pong = redisTemplate.getConnectionFactory()
-                        .getConnection()
-                        .ping();
-                status.put("redis", "PONG".equalsIgnoreCase(pong) ? "UP" : "UNEXPECTED: " + pong);
+            // try-with-resources: the connection must be returned, or every probe leaks one
+            try (var connection = redisTemplate.getConnectionFactory().getConnection()) {
+                String pong = connection.ping();
+                status.put("redis", "PONG".equalsIgnoreCase(pong) ? "UP" : "DOWN");
             } catch (Exception e) {
-                status.put("redis", "DOWN: " + e.getMessage());
+                status.put("redis", "DOWN");
             }
         } else {
             status.put("redis", "DISABLED");
         }
 
-        boolean allUp = status.values().stream().allMatch(v -> "UP".equals(v) || "DISABLED".equals(v));
-        if (!allUp) {
+        // PostgreSQL is required; Redis is optional (cache and rate limiter fall back
+        // without it), so a Redis outage reports "degraded" but stays 200.
+        if (!"UP".equals(status.get("database"))) {
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
-                    .body(ApiResponse.error("One or more services are degraded", status));
+                    .body(ApiResponse.error("Database unavailable", status));
+        }
+        if ("DOWN".equals(status.get("redis"))) {
+            return ResponseEntity.ok(ApiResponse.success("Degraded: Redis unavailable, running without cache", status));
         }
         return ResponseEntity.ok(ApiResponse.success("All systems operational", status));
     }
