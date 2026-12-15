@@ -228,8 +228,11 @@ jobs:
           echo "::warning::Skipping OWASP Dependency-Check — no NVD_API_KEY repo secret configured."
           echo "::warning::Get a free key at https://nvd.nist.gov/developers/request-an-api-key and add it as a repo secret named NVD_API_KEY."
 
-      - name: npm audit (frontend)
-        run: npm audit --audit-level=critical
+      # Only the packages that end up in the static build are audited. react-scripts and its
+      # dev server are build tools (devDependencies); nginx serves the compiled files, so their
+      # advisories do not reach production.
+      - name: npm audit (frontend runtime dependencies)
+        run: npm audit --omit=dev --audit-level=critical
         working-directory: frontend
 
 
