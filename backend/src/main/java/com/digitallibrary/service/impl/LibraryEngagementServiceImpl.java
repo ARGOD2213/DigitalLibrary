@@ -49,7 +49,10 @@ public class LibraryEngagementServiceImpl implements LibraryEngagementService {
     @Transactional
     public ReviewResponse addReview(String userEmail, Long bookId, CreateReviewRequest request) {
         AppUser user = getUser(userEmail);
-        Book book = getBook(bookId);
+        // Lock the book row first: a second review of the same book waits here until this
+        // transaction commits, so its average calculation includes this review.
+        Book book = bookRepository.findByIdForUpdate(bookId)
+                .orElseThrow(() -> new ResourceNotFoundException("Book not found"));
 
         Optional<Review> existing = reviewRepository.findByUserIdAndBookId(user.getId(), bookId);
         Review review;
@@ -91,8 +94,10 @@ public class LibraryEngagementServiceImpl implements LibraryEngagementService {
             // Ownership check: being logged in is not enough, it must be YOUR review (403 otherwise).
             throw new ForbiddenException("You can only delete your own reviews");
         }
+        // Same lock as addReview, so a parallel review sees the average without this one.
+        Book book = bookRepository.findByIdForUpdate(review.getBook().getId()).orElse(review.getBook());
         reviewRepository.delete(review);
-        updateBookAverageRating(review.getBook());
+        updateBookAverageRating(book);
     }
 
     // ─── FAVORITES ─────────────────────────────────────────────────────────────
@@ -216,10 +221,13 @@ public class LibraryEngagementServiceImpl implements LibraryEngagementService {
 
     /** Recomputes the average with SQL AVG() over moderated reviews and stores it on the book. */
     private void updateBookAverageRating(Book book) {
-        Double avg = reviewRepository.getAverageRatingByBookId(book.getId());
-        if (avg != null) {
-            book.setAverageRating(BigDecimal.valueOf(avg));
-            bookRepository.save(book);
+        Double average = reviewRepository.getAverageRatingByBookId(book.getId());
+        if (average == null) {
+            // No reviews left (the last one was deleted): show 0 instead of the old average.
+            book.setAverageRating(BigDecimal.ZERO);
+        } else {
+            book.setAverageRating(BigDecimal.valueOf(average));
         }
+        bookRepository.save(book);
     }
 }

@@ -1,9 +1,11 @@
 package com.digitallibrary.repository;
 
 import com.digitallibrary.entity.Book;
+import jakarta.persistence.LockModeType;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
@@ -19,6 +21,15 @@ public interface BookRepository extends JpaRepository<Book, Long> {
 
     /** Any book that is not soft-deleted (drafts included; callers check visibility). */
     Optional<Book> findByIdAndDeletedAtIsNull(Long id);
+
+    /**
+     * Same as {@link #findByIdAndDeletedAtIsNull} but locks the book row (SELECT ... FOR UPDATE)
+     * until the transaction ends. Used when a review changes, so two reviews of the same book
+     * recalculate the average one after another and the second one sees the first.
+     */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("SELECT b FROM Book b WHERE b.id = :id AND b.deletedAt IS NULL")
+    Optional<Book> findByIdForUpdate(@Param("id") Long id);
 
     /**
      * Atomic in-database increment ("view_count = view_count + 1"): no lost updates when
