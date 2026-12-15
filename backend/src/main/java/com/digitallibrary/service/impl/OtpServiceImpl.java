@@ -68,8 +68,13 @@ public class OtpServiceImpl implements OtpService {
         log.info("OTP generated and sent for target={} type={} channel={}", target, type, channel);
     }
 
+    /**
+     * noRollbackFor matters: a wrong code increments attempt_count and then throws to
+     * return 401. Rolling that back would leave the counter at zero and allow
+     * unlimited guessing of a 6-digit code.
+     */
     @Override
-    @Transactional
+    @Transactional(noRollbackFor = AuthenticationException.class)
     public boolean verifyOtp(String target, String type, String code) {
         List<Otp> validOtps = otpRepository.findValidOtps(target, type, LocalDateTime.now());
 
@@ -89,7 +94,10 @@ public class OtpServiceImpl implements OtpService {
         // Increment attempt count
         latestOtp.setAttemptCount(latestOtp.getAttemptCount() + 1);
 
-        if (!latestOtp.getCode().equals(code)) {
+        boolean matches = code != null && java.security.MessageDigest.isEqual(
+                latestOtp.getCode().getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                code.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        if (!matches) {
             otpRepository.save(latestOtp);
             int remainingAttempts = MAX_ATTEMPTS - latestOtp.getAttemptCount();
             throw new AuthenticationException("Invalid OTP. " + remainingAttempts + " attempt(s) remaining.");
@@ -108,9 +116,10 @@ public class OtpServiceImpl implements OtpService {
         generateAndSendOtp(user, target, type, channel);
     }
 
+    private static final SecureRandom RANDOM = new SecureRandom();
+
     private String generateOtpCode() {
-        SecureRandom random = new SecureRandom();
-        int otp = 100000 + random.nextInt(900000);
+        int otp = 100000 + RANDOM.nextInt(900000);
         return String.valueOf(otp);
     }
 
