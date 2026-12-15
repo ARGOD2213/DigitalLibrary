@@ -6,9 +6,16 @@ actually does. File references are under `backend/src/main/java/com/digitallibra
 ## Authentication and sessions
 
 **How does login work?**
-`AuthController.login` authenticates email + password with Spring Security's
-`DaoAuthenticationProvider` (BCrypt). It returns a 15-minute HS256 access JWT
-(`JwtService`) and an opaque refresh token from `RefreshTokenServiceImpl.createRefreshToken`.
+`AuthController.login` only calls `AuthServiceImpl.login`, which authenticates email +
+password with Spring Security's `DaoAuthenticationProvider` (BCrypt). It returns a
+15-minute HS256 access JWT (`JwtService`) and an opaque refresh token from
+`RefreshTokenServiceImpl.createRefreshToken`. All auth logic lives in `AuthServiceImpl`;
+the controller is HTTP only.
+
+**Two people register with the same email at the same moment?**
+Both can pass the "email exists?" check, but `users.email` is `UNIQUE`, so the second
+insert fails with `DataIntegrityViolationException`, which the global handler maps to
+409. The check is for a friendly 400 message; the constraint is the real guarantee.
 
 **Why is the refresh token opaque and not a JWT?**
 It must be revocable and checked against server state on every use anyway, so a
@@ -31,7 +38,9 @@ Every login starts a *family* (`family_id`). `/api/auth/refresh`:
 The original code revoked the user's tokens and then threw an exception inside the
 same `@Transactional` method. Runtime exceptions roll the transaction back, so the
 revocation never committed: replay was "detected" but nothing was revoked. The fix
-is `@Transactional(noRollbackFor = AuthenticationException.class)`.
+is `@Transactional(noRollbackFor = AuthenticationException.class)`. For the same
+reason `AuthServiceImpl.refresh` is deliberately not `@Transactional`: an outer
+transaction would be marked rollback-only by the exception and undo the revocation.
 `RefreshTokenRotationIntegrationTest.replayingRotatedToken_revokesWholeFamily...`
 fails if that attribute is removed. The same bug existed in `OtpServiceImpl.verifyOtp`
 (the failed-attempt counter was rolled back, allowing unlimited OTP guesses) and is
@@ -81,7 +90,15 @@ which the audit aspect records as a FAILURE with the actor and book id.
 
 **Can anyone see unpublished drafts?**
 `GET /api/books/{id}` is public, but drafts return 404 unless the caller is an admin
-or the owner (404 instead of 403 so the existence of a draft is not revealed).
+or the owner (404 instead of 403 so the existence of a draft is not revealed). The
+public list and `GET /api/books/search` only return published, non-deleted books
+(search used to leak drafts; `searchBooks_ShouldNotReturnUnpublishedDrafts`).
+
+**A URL rule that was too broad?**
+`POST /api/books/**` is Vendor/Admin, which also caught `POST /api/books/{id}/progress`,
+so readers got 403 when saving reading progress. An explicit "authenticated" rule for
+that path now comes before the broad one (`firstReadingProgress_countsAView_atomically`).
+Spring Security uses the first matching rule, so specific rules go first.
 
 **Can a reader download a paid book without buying it?**
 No. `getPresignedAccessUrl` issues a 60-minute S3 pre-signed URL only for free
@@ -114,7 +131,15 @@ disputes). The current model has only SUCCESS/FAILED.
 **Why `UPDATE books SET total_sales = total_sales + 1`?**
 Read-modify-write through JPA (`book.setTotalSales(book.getTotalSales() + 1)`)
 loses updates when two transactions read the same value. The single UPDATE is
-atomic in PostgreSQL. Same for `view_count`.
+atomic in PostgreSQL. Same for `view_count`, including the first reading-progress
+save, which used to do read-modify-write.
+
+**But a later `save(book)` could still write an old counter back?**
+It could: Hibernate's default UPDATE contains every column, so saving a book loaded
+before other users' increments (for example to store a new average rating) would
+write the stale `view_count` back. `Book` has `@DynamicUpdate`, so the UPDATE only
+contains the columns that changed (`BookCounterLostUpdateIntegrationTest` fails
+without it). `@Version` would be the stricter alternative; it is not used.
 
 **What is the MOCK gateway?**
 A demo path: checkout completes instantly and paid subscription plans activate
@@ -150,6 +175,30 @@ Redis port and checks catalog, login and health.
 Not handled: when a hot key expires, concurrent misses all query PostgreSQL. For
 this catalog the query is cheap; `@Cacheable(sync = true)` would collapse misses
 per instance if needed.
+
+## Duplicates and concurrency, per feature
+
+**Two identical reviews at the same moment?**
+`addReview` is an upsert (find by user + book, update or insert), but two parallel
+requests can both see "no review". V3 adds `UNIQUE(user_id, book_id)` on `reviews`;
+the loser gets 409. `parallelReviewPosts_leaveExactlyOneReview_andNoServerErrors`
+fires six posts at once and expects one row and only 201/409.
+
+**Two subscribe calls at once?**
+V3 adds a partial unique index: `UNIQUE(user_id) WHERE status = 'ACTIVE'`. A user can
+have many cancelled/expired rows but only one ACTIVE. Resubscribing cancels the old
+row with `saveAndFlush` first, because Hibernate would otherwise run the INSERT before
+the UPDATE and hit the index (`resubscribing_cancelsTheOldSubscription_...`).
+
+**Favourites, reading history, vendor applications?**
+All have database unique constraints (`uk_user_book_favorite`, `uk_user_book_history`,
+`vendor_profiles.user_id`). The service checks first for a friendly answer; the
+constraint catches the race and becomes 409.
+
+**Where is there still a race?**
+`books.isbn` has no unique constraint (duplicate ISBN is an application check only),
+checkout has no idempotency key (double click = two orders), and OTP verify does not
+lock the row. All three are listed in the README's known limits.
 
 ## Rate limiting
 
@@ -194,25 +243,35 @@ go to a queue.
 
 ## Database and migrations
 
-- Flyway owns the schema (`V1__init_schema.sql`, `V2__refresh_token_families.sql`);
+- Flyway owns the schema (`V1__init_schema.sql`, `V2__refresh_token_families.sql`,
+  `V3__duplicate_guards.sql`);
   Hibernate runs with `ddl-auto=validate`. Tests run the real migrations on
   PostgreSQL 16, so entity/migration drift fails the build.
 - V2 deletes existing refresh tokens because they were stored in plaintext without a
   family; users simply log in again.
+- V3 first removes existing duplicates (keeps the newest review, cancels older
+  ACTIVE subscriptions) and then adds the unique guards, so it applies cleanly to a
+  database that already has bad rows.
 - Soft delete for books (`deleted_at`); catalog queries filter it.
+- `authors`, `categories`, `book_files`, `notifications` exist in V1 but no code
+  uses them yet; books keep author and category as text.
 
 ## Testing approach
 
 - Integration tests use Testcontainers PostgreSQL + Redis (not H2) because the
   behaviour under test depends on the real engines: `FOR UPDATE` locking, Lua
   scripts, TTLs, Flyway SQL.
-- Concurrency is tested directly with thread pools against the service layer.
+- Concurrency is tested directly with threads released together by a
+  `CountDownLatch`, against the service layer and over HTTP
+  (`concurrency/DuplicateProtectionIntegrationTest`, `concurrency/BookCounterLostUpdateIntegrationTest`).
 - Several tests were written to fail against the old behaviour (reuse rollback, OTP
   counter, vendor checkout 500, paid-content URL).
 
 ## Known gaps (honest answers)
 
 - No real Stripe/Razorpay checkout-session creation; MOCK gateway is the demo path.
+- Checkout has no idempotency key; `books.isbn` is not unique in the database; OTP
+  verify does not lock its row; no `@Version` optimistic locking anywhere.
 - Access tokens are not individually revocable before expiry.
 - Notification emails are sent inside transactions (fine for the mock, should be
   after-commit with SES).
