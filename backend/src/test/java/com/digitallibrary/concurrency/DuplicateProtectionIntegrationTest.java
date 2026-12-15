@@ -28,7 +28,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 
 /**
- * Proves the V3 database constraints: even when requests race past the service's
+ * Proves the V3/V4 database constraints: even when requests race past the service's
  * "already exists?" check, the database keeps exactly one row and the losers get
  * 409 Conflict, never 500.
  */
@@ -117,6 +117,40 @@ class DuplicateProtectionIntegrationTest extends BaseIntegrationTest {
         assertThat(userSubscriptionRepository.findByUserIdOrderByCreatedAtDesc(user.getId()))
                 .extracting(UserSubscription::getStatus)
                 .containsExactlyInAnyOrder("ACTIVE", "CANCELLED");
+    }
+
+    @Test
+    void database_rejectsASecondBookWithTheSameIsbn_butAllowsBooksWithoutIsbn() {
+        Book first = new Book("ISBN Book One", "Author", "Technology", "978-0-00-000001-1", 1);
+        bookRepository.saveAndFlush(first);
+
+        Book sameIsbn = new Book("ISBN Book Two", "Author", "Technology", "978-0-00-000001-1", 1);
+        assertThatThrownBy(() -> bookRepository.saveAndFlush(sameIsbn))
+                .isInstanceOf(DataIntegrityViolationException.class);
+
+        bookRepository.saveAndFlush(new Book("No ISBN A", "Author", "Technology", null, 1));
+        bookRepository.saveAndFlush(new Book("No ISBN B", "Author", "Technology", null, 1));
+        bookRepository.saveAndFlush(new Book("Blank ISBN A", "Author", "Technology", "", 1));
+        bookRepository.saveAndFlush(new Book("Blank ISBN B", "Author", "Technology", "", 1));
+    }
+
+    @Test
+    void parallelBookCreatesWithTheSameIsbn_leaveExactlyOneBook() throws Exception {
+        AppUser admin = createUser("race-isbn@example.com", "ROLE_ADMIN");
+        String token = "Bearer " + tokenFor(admin);
+        String body = "{\"title\":\"Race ISBN\",\"author\":\"A. Writer\",\"category\":\"Technology\","
+                + "\"isbn\":\"978-0-00-000002-2\",\"availableCopies\":1,\"free\":true,\"published\":true}";
+
+        List<Integer> statuses = runInParallel(() -> mockMvc.perform(post("/api/books")
+                        .header("Authorization", token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andReturn().getResponse().getStatus());
+
+        assertThat(statuses).allMatch(status -> status == 201 || status == 409);
+        assertThat(statuses).contains(201);
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM books WHERE isbn = '978-0-00-000002-2'", Integer.class)).isEqualTo(1);
     }
 
     /** Starts all requests at the same instant (a latch) and returns their HTTP statuses. */

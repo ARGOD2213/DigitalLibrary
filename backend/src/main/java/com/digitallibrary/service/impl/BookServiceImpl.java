@@ -421,8 +421,8 @@ public class BookServiceImpl implements BookService {
 
     /**
      * Friendly duplicate check that returns a clear 409 message.
-     * Note: books.isbn has no UNIQUE constraint in the schema, so two requests racing
-     * with the same new ISBN could both pass this check (see README "known limits").
+     * Two requests racing with the same new ISBN can both pass this check; the partial
+     * unique index uk_books_isbn (V4) then rejects the second insert, which becomes 409.
      */
     private void checkDuplicateIsbn(String isbn, Long excludeId) {
         if (isbn == null || isbn.isBlank()) {

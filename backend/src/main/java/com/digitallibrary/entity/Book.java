@@ -49,6 +49,7 @@ public class Book {
     @JoinColumn(name = "vendor_profile_id")
     private VendorProfile vendorProfile;
 
+    /** Unique when present: partial index uk_books_isbn (V4) ignores NULL and empty values. */
     @Column(length = 50)
     private String isbn;
 
