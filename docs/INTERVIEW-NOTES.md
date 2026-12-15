@@ -195,10 +195,15 @@ All have database unique constraints (`uk_user_book_favorite`, `uk_user_book_his
 `vendor_profiles.user_id`). The service checks first for a friendly answer; the
 constraint catches the race and becomes 409.
 
+**Two vendors create a book with the same new ISBN at once?**
+Both pass `checkDuplicateIsbn`; V4's partial unique index
+`UNIQUE(isbn) WHERE isbn IS NOT NULL AND isbn <> ''` rejects the second insert (409).
+Partial, because many books have no ISBN. Before V4 the duplicate was saved and every
+later lookup by that ISBN failed with a 500 (`parallelBookCreatesWithTheSameIsbn_leaveExactlyOneBook`).
+
 **Where is there still a race?**
-`books.isbn` has no unique constraint (duplicate ISBN is an application check only),
-checkout has no idempotency key (double click = two orders), and OTP verify does not
-lock the row. All three are listed in the README's known limits.
+Checkout has no idempotency key (double click = two orders), and OTP verify does not
+lock the row. Both are listed in the README's known limits.
 
 ## Rate limiting
 
@@ -244,7 +249,7 @@ go to a queue.
 ## Database and migrations
 
 - Flyway owns the schema (`V1__init_schema.sql`, `V2__refresh_token_families.sql`,
-  `V3__duplicate_guards.sql`);
+  `V3__duplicate_guards.sql`, `V4__unique_book_isbn.sql`);
   Hibernate runs with `ddl-auto=validate`. Tests run the real migrations on
   PostgreSQL 16, so entity/migration drift fails the build.
 - V2 deletes existing refresh tokens because they were stored in plaintext without a
@@ -270,8 +275,7 @@ go to a queue.
 ## Known gaps (honest answers)
 
 - No real Stripe/Razorpay checkout-session creation; MOCK gateway is the demo path.
-- Checkout has no idempotency key; `books.isbn` is not unique in the database; OTP
-  verify does not lock its row; no `@Version` optimistic locking anywhere.
+- Checkout has no idempotency key; OTP verify does not lock its row; no `@Version` optimistic locking anywhere.
 - Access tokens are not individually revocable before expiry.
 - Notification emails are sent inside transactions (fine for the mock, should be
   after-commit with SES).

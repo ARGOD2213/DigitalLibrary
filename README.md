@@ -34,7 +34,7 @@ Short interview Q&A: [docs/INTERVIEW-NOTES.md](docs/INTERVIEW-NOTES.md).
 | AI | Spring AI + Google Gemini (admin only) | `POST /api/admin/ai/ask` |
 | Cloud | AWS S3 (pre-signed URLs), SES (email), SNS (SMS), all mockable | files and notifications |
 | Frontend | React 18, MUI, nginx | single-page app |
-| Tests | JUnit 5, MockMvc, Testcontainers (real PostgreSQL + Redis), AssertJ, JaCoCo | 96 backend tests |
+| Tests | JUnit 5, MockMvc, Testcontainers (real PostgreSQL + Redis), AssertJ, JaCoCo | 98 backend tests |
 | Delivery | Docker, docker compose, GitHub Actions | build, test, images |
 
 ---
@@ -59,7 +59,7 @@ flowchart LR
 
     RL <-->|INCR per-minute counter| R[(Redis)]
     S <-->|"@Cacheable catalog / plans"| R
-    REPO --> PG[(PostgreSQL<br/>Flyway V1-V3)]
+    REPO --> PG[(PostgreSQL<br/>Flyway V1-V4)]
     AUD --> PG
     S --> AWS[S3 / SES / SNS<br/>mock by default]
     S --> AI[Gemini via Spring AI]
@@ -137,7 +137,7 @@ backend/src/main/java/com/digitallibrary/
     ClientIpResolver.java          trusted client IP for rate limiting and audit
 backend/src/main/resources/
   application.properties           all settings, overridable with environment variables
-  db/migration/V1..V3              Flyway SQL migrations (the schema lives here, not in Hibernate)
+  db/migration/V1..V4              Flyway SQL migrations (the schema lives here, not in Hibernate)
 backend/src/test/java/com/digitallibrary/
   BaseIntegrationTest.java         starts PostgreSQL + Redis containers, cleans tables per test
   ai/ auth/ catalog/ concurrency/ engagement/ otp/ ratelimit/ resilience/ security/ subscription/ vendor/ web/
@@ -156,7 +156,7 @@ directly: `AuditLogController` (read-only paged queries, nothing to put in a ser
 ## 4. Database
 
 The schema is owned by **Flyway**: `V1__init_schema.sql`, `V2__refresh_token_families.sql`,
-`V3__duplicate_guards.sql`. Hibernate runs with `ddl-auto=validate`, so if an entity and a migration
+`V3__duplicate_guards.sql`, `V4__unique_book_isbn.sql`. Hibernate runs with `ddl-auto=validate`, so if an entity and a migration
 disagree, the app (and the test suite) fails at startup instead of silently changing the schema.
 
 ### 4.1 Tables the code uses
@@ -167,7 +167,7 @@ disagree, the app (and the test suite) fails at startup instead of silently chan
 | `refresh_tokens` | `token` (SHA-256 hash), `family_id`, `revoked`, `revoked_reason`, `expires_at`, `replaced_by_token` | `UNIQUE(token)`, `idx_refresh_tokens_family`, `idx_refresh_tokens_user`, FK `user_id ON DELETE CASCADE` | Only the hash is stored, so a DB leak gives no usable tokens. `family_id` groups the rotations of one login so reuse revokes the whole family; the indexes make "revoke family" and "revoke all of a user's" fast. |
 | `otps` | `target`, `type`, `code`, `attempt_count`, `is_used`, `expires_at` | `idx_otps_target_type` (V3) | `attempt_count` limits guessing to 3; `is_used` makes a code single use; the index serves the verify and "5 per hour" queries. |
 | `vendor_profiles` | `user_id`, `store_name`, `commission_rate`, `status` | `UNIQUE(user_id)` | One vendor profile per user, so a double-submitted application cannot create two. |
-| `books` | `title`, `author_name`, `category_name`, `isbn`, `price`, `is_published`, `status`, `uploaded_by_user_id`, `vendor_profile_id`, `view_count`, `total_sales`, `average_rating`, `deleted_at` | `idx_books_vendor`, `idx_books_status` (and `idx_books_author` / `idx_books_category` on the unused `author_id` / `category_id`) | `deleted_at` is the soft delete (orders and reviews still point to the row). `uploaded_by_user_id` / `vendor_profile_id` are the ownership used by "only your own book". Counters are only changed with atomic `UPDATE ... SET x = x + 1`. |
+| `books` | `title`, `author_name`, `category_name`, `isbn`, `price`, `is_published`, `status`, `uploaded_by_user_id`, `vendor_profile_id`, `view_count`, `total_sales`, `average_rating`, `deleted_at` | **`uk_books_isbn`** = `UNIQUE(isbn) WHERE isbn IS NOT NULL AND isbn <> ''` (V4), `idx_books_vendor`, `idx_books_status` (and `idx_books_author` / `idx_books_category` on the unused `author_id` / `category_id`) | One book per ISBN even when two creates race; books without an ISBN are not restricted. `deleted_at` is the soft delete (orders and reviews still point to the row). `uploaded_by_user_id` / `vendor_profile_id` are the ownership used by "only your own book". Counters are only changed with atomic `UPDATE ... SET x = x + 1`. |
 | `orders` | `order_number`, `user_id`, `total_amount`, `platform_fee`, `status` | `UNIQUE(order_number)`, `idx_orders_user` | `status` goes PENDING -> PAID / FAILED. A PAID order containing a book is what entitles a buyer to read it. |
 | `order_items` | `order_id`, `book_id`, `vendor_profile_id`, `price`, `vendor_earning`, `platform_commission` | FK `order_id ON DELETE CASCADE` | One row per book in the order; keeps the money split at the moment of sale. |
 | `payments` | `transaction_id`, `payment_gateway`, `amount`, `status`, `order_id` | `UNIQUE(transaction_id)`, `idx_payments_user` | `transaction_id` is the idempotency key for webhooks; the row is locked with `SELECT ... FOR UPDATE` while a webhook is processed. |
@@ -189,7 +189,7 @@ as text.
 
 | Problem | Technique | Where |
 |---|---|---|
-| Two identical inserts at the same moment | `UNIQUE` constraint / partial unique index; the loser gets `DataIntegrityViolationException`, mapped to `409` | `users`, `vendor_profiles`, `favorites`, `reading_history`, `reviews`, `user_subscriptions`, `payments.transaction_id` |
+| Two identical inserts at the same moment | `UNIQUE` constraint / partial unique index; the loser gets `DataIntegrityViolationException`, mapped to `409` | `users`, `vendor_profiles`, `favorites`, `reading_history`, `reviews`, `user_subscriptions`, `books.isbn`, `payments.transaction_id` |
 | Two requests changing the same row (money, sessions) | Pessimistic lock `SELECT ... FOR UPDATE` (`@Lock(PESSIMISTIC_WRITE)`) | `PaymentRepository.findByTransactionIdForUpdate`, `RefreshTokenRepository.findByTokenForUpdate` |
 | Counters incremented by many users at once | Atomic SQL `UPDATE books SET view_count = view_count + 1` (no read-modify-write) | `BookRepository.incrementViewCount`, `incrementTotalSales` |
 | Saving one field of a stale entity overwrites others | `@DynamicUpdate` on `Book`: the UPDATE contains only changed columns | `entity/Book.java` |
@@ -317,7 +317,7 @@ token on a protected endpoint gives `401`, and a valid token with the wrong role
   1. Validation: title, author, category required; copies >= 0.
   2. ISBN already used -> `DuplicateResourceException` -> `409`.
   3. `assignOwner()` sets `uploaded_by_user_id` and, for a vendor, links the book to their vendor profile (this is what later allows the vendor to edit it).
-- **Duplicates:** the ISBN check is application level only; `books.isbn` has no `UNIQUE` constraint (see [known limits](#8-not-implemented--known-limits)).
+- **Duplicates / concurrency:** two creates with the same new ISBN at the same moment can both pass `checkDuplicateIsbn()`; the partial unique index `uk_books_isbn` (V4) rejects the second insert -> `409` (`parallelBookCreatesWithTheSameIsbn_leaveExactlyOneBook`). Before V4 the duplicate row was saved and every later `findByIsbn()` failed with a 500.
 - **Caching:** evicts the catalog so the new book shows up at once (if published).
 
 #### `PUT /api/books/{id}`
@@ -648,7 +648,7 @@ These are local demo accounts only. Set `SEED_DEMO_DATA=false` anywhere real use
 cd backend
 mvn -B verify      # needs Docker: Testcontainers starts PostgreSQL 16 and Redis 7
 ```
-96 tests. Integration tests extend `BaseIntegrationTest`: one PostgreSQL and one Redis container per
+98 tests. Integration tests extend `BaseIntegrationTest`: one PostgreSQL and one Redis container per
 run, schema built by the real Flyway migrations and validated by Hibernate, and every test starts from
 truncated tables and an empty Redis. Real engines are used (not H2) because the behaviour under test
 depends on them: `FOR UPDATE`, unique and partial indexes, Lua scripts, TTLs. Coverage report:
@@ -664,7 +664,7 @@ depends on them: `FOR UPDATE`, unique and partial indexes, Lua scripts, TTLs. Co
 | `catalog/CatalogCacheIntegrationTest` | catalog cached in Redis, evicted on write, TTL set |
 | `catalog/ContentAccessIntegrationTest`, `subscription/SubscriptionIntegrationTest` | paid file URL only for buyers / subscribers / owners / admins; path traversal blocked; plan cache |
 | `security/PaymentWebhookIdempotencyIntegrationTest`, `security/PaymentWebhookSecurityIntegrationTest` | signature, timestamp, tampering, duplicate and concurrent duplicate deliveries, checkout + commission |
-| `concurrency/DuplicateProtectionIntegrationTest` | one review per user and book, one ACTIVE subscription; parallel requests leave 1 row and get 409 |
+| `concurrency/DuplicateProtectionIntegrationTest` | one review per user and book, one ACTIVE subscription, one book per ISBN; parallel requests leave 1 row and get 409 |
 | `concurrency/BookCounterLostUpdateIntegrationTest` | counters do not lose concurrent increments; readers can save progress |
 | `otp/OtpServiceIntegrationTest` | single use, 3-attempt lock, newest code only, 5 per hour |
 | `ratelimit/RateLimitFilterTest`, `web/ClientIpResolverTest` | 429 + Retry-After, stricter auth budget, health / webhook not limited, spoofed XFF ignored |
@@ -686,8 +686,6 @@ hand on `main`.
 - **Checkout has no idempotency key.** Pressing "Buy" twice creates two orders. Fix: an
   `Idempotency-Key` header stored under a unique constraint.
 - **No optimistic locking (`@Version`).** Concurrent edits of the same book: last write wins.
-- **`books.isbn` is not UNIQUE in the database.** Duplicate ISBNs are blocked by an application check
-  only, so two simultaneous creates with the same new ISBN could both succeed.
 - **OTP verify does not lock the row.** Two guesses at the very same moment may count as one attempt.
 - **Access tokens cannot be revoked before expiry** (15 minutes). A Redis deny-list by token id would
   fix it.
