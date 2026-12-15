@@ -20,7 +20,8 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 
 /**
  * Checkout with an Idempotency-Key header: a retried or double-clicked "Buy" with the
- * same key returns the first payment instead of charging again.
+ * same key returns the first payment instead of charging again. Without a key, the
+ * server-side fallback does the same for the same cart within 60 seconds.
  */
 class CheckoutIdempotencyIntegrationTest extends BaseIntegrationTest {
 
@@ -97,6 +98,80 @@ class CheckoutIdempotencyIntegrationTest extends BaseIntegrationTest {
         assertThat(count("payments")).isEqualTo(1);
         assertThat(count("orders")).isEqualTo(1);
         assertThat(salesOf(book)).isEqualTo(1);
+    }
+
+    @Test
+    void withoutKey_sameCartTwice_returnsTheFirstPayment() throws Exception {
+        AppUser buyer = createUser("nokey-twice@example.com", "ROLE_USER");
+        Book book = createOwnedBook("No Key Book", createUser("nokey-owner1@example.com", "ROLE_VENDOR"),
+                new BigDecimal("40.00"));
+        String token = "Bearer " + tokenFor(buyer);
+
+        String first = checkout(token, book, null).getResponse().getContentAsString();
+        String second = checkout(token, book, null).getResponse().getContentAsString();
+
+        assertThat(transactionIdOf(second)).isEqualTo(transactionIdOf(first));
+        assertThat(count("orders")).isEqualTo(1);
+        assertThat(salesOf(book)).isEqualTo(1);
+    }
+
+    @Test
+    void withoutKey_parallelDoubleSubmit_createsOneOrder() throws Exception {
+        AppUser buyer = createUser("nokey-race@example.com", "ROLE_USER");
+        Book book = createOwnedBook("No Key Race Book", createUser("nokey-owner2@example.com", "ROLE_VENDOR"),
+                new BigDecimal("75.00"));
+        String token = "Bearer " + tokenFor(buyer);
+
+        int threads = 6;
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        CountDownLatch startSignal = new CountDownLatch(1);
+        List<String> bodies = new ArrayList<>();
+        try {
+            List<Future<MvcResult>> futures = new ArrayList<>();
+            for (int i = 0; i < threads; i++) {
+                futures.add(pool.submit(() -> {
+                    startSignal.await();
+                    return checkout(token, book, null);
+                }));
+            }
+            startSignal.countDown();
+            for (Future<MvcResult> future : futures) {
+                MvcResult result = future.get();
+                assertThat(result.getResponse().getStatus()).isEqualTo(201);
+                bodies.add(result.getResponse().getContentAsString());
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+
+        // The user-row lock makes the requests run one after another: the first creates the
+        // order, every later one finds it and returns the same payment.
+        String firstTransaction = transactionIdOf(bodies.get(0));
+        assertThat(bodies).allMatch(body -> transactionIdOf(body).equals(firstTransaction));
+        assertThat(count("orders")).isEqualTo(1);
+        assertThat(count("payments")).isEqualTo(1);
+        assertThat(salesOf(book)).isEqualTo(1);
+    }
+
+    @Test
+    void withoutKey_differentCart_orAfterTheWindow_orAfterAFailure_isANewOrder() throws Exception {
+        AppUser buyer = createUser("nokey-new@example.com", "ROLE_USER");
+        AppUser owner = createUser("nokey-owner3@example.com", "ROLE_VENDOR");
+        Book bookA = createOwnedBook("Cart A", owner, new BigDecimal("10.00"));
+        Book bookB = createOwnedBook("Cart B", owner, new BigDecimal("12.00"));
+        String token = "Bearer " + tokenFor(buyer);
+
+        checkout(token, bookA, null);
+        checkout(token, bookB, null);                       // different cart
+        assertThat(count("payments")).isEqualTo(2);
+
+        jdbcTemplate.update("UPDATE payments SET created_at = created_at - INTERVAL '2 minutes'");
+        checkout(token, bookA, null);                       // same cart, but outside the 60 s window
+        assertThat(count("payments")).isEqualTo(3);
+
+        jdbcTemplate.update("UPDATE payments SET status = 'FAILED'");
+        checkout(token, bookA, null);                       // the earlier attempt failed: buying again is allowed
+        assertThat(count("payments")).isEqualTo(4);
     }
 
     @Test

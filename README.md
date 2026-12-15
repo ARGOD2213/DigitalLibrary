@@ -34,7 +34,7 @@ Short interview Q&A: [docs/INTERVIEW-NOTES.md](docs/INTERVIEW-NOTES.md).
 | AI | Spring AI + Google Gemini (admin only) | `POST /api/admin/ai/ask` |
 | Cloud | AWS S3 (pre-signed URLs), SES (email), SNS (SMS), all mockable | files and notifications |
 | Frontend | React 18, React Router 7, axios 1.22, MUI, nginx | single-page app (see 6.7) |
-| Tests | JUnit 5, MockMvc, Testcontainers (real PostgreSQL + Redis), AssertJ, JaCoCo; Jest (from react-scripts) | 125 backend tests, 7 frontend tests |
+| Tests | JUnit 5, MockMvc, Testcontainers (real PostgreSQL + Redis), AssertJ, JaCoCo; Jest (from react-scripts) | 128 backend tests, 7 frontend tests |
 | Delivery | Docker, docker compose, GitHub Actions | build, test, images |
 
 ---
@@ -59,7 +59,7 @@ flowchart LR
 
     RL <-->|INCR per-minute counter| R[(Redis)]
     S <-->|"@Cacheable catalog / plans"| R
-    REPO --> PG[(PostgreSQL<br/>Flyway V1-V5)]
+    REPO --> PG[(PostgreSQL<br/>Flyway V1-V6)]
     AUD --> PG
     S --> AWS[S3 / SES / SNS<br/>mock by default]
     S --> AI[Gemini via Spring AI]
@@ -141,7 +141,7 @@ backend/src/main/java/com/digitallibrary/
     ClientIpResolver.java          trusted client IP for rate limiting and audit
 backend/src/main/resources/
   application.properties           all settings, overridable with environment variables
-  db/migration/V1..V5              Flyway SQL migrations (the schema lives here, not in Hibernate)
+  db/migration/V1..V6              Flyway SQL migrations (the schema lives here, not in Hibernate)
 backend/src/test/java/com/digitallibrary/
   BaseIntegrationTest.java         starts PostgreSQL + Redis containers, cleans tables per test
   ai/ auth/ catalog/ concurrency/ engagement/ otp/ ratelimit/ resilience/ security/ subscription/ vendor/ web/
@@ -164,7 +164,7 @@ directly: `AuditLogController` (read-only paged queries, nothing to put in a ser
 ## 4. Database
 
 The schema is owned by **Flyway**: `V1__init_schema.sql`, `V2__refresh_token_families.sql`,
-`V3__duplicate_guards.sql`, `V4__unique_book_isbn.sql`, `V5__checkout_idempotency_key.sql`. Hibernate runs with `ddl-auto=validate`, so if an entity and a migration
+`V3__duplicate_guards.sql`, `V4__unique_book_isbn.sql`, `V5__checkout_idempotency_key.sql`, `V6__checkout_cart_fingerprint.sql`. Hibernate runs with `ddl-auto=validate`, so if an entity and a migration
 disagree, the app (and the test suite) fails at startup instead of silently changing the schema.
 
 ### 4.1 Tables the code uses
@@ -178,7 +178,7 @@ disagree, the app (and the test suite) fails at startup instead of silently chan
 | `books` | `title`, `author_name`, `category_name`, `isbn`, `price`, `is_published`, `status`, `uploaded_by_user_id`, `vendor_profile_id`, `view_count`, `total_sales`, `average_rating`, `deleted_at` | **`uk_books_isbn`** = `UNIQUE(isbn) WHERE isbn IS NOT NULL AND isbn <> ''` (V4), `idx_books_vendor`, `idx_books_status` (and `idx_books_author` / `idx_books_category` on the unused `author_id` / `category_id`) | One book per ISBN even when two creates race; books without an ISBN are not restricted. `deleted_at` is the soft delete (orders and reviews still point to the row). `uploaded_by_user_id` / `vendor_profile_id` are the ownership used by "only your own book". Counters are only changed with atomic `UPDATE ... SET x = x + 1`. |
 | `orders` | `order_number`, `user_id`, `total_amount`, `platform_fee`, `status` | `UNIQUE(order_number)`, `idx_orders_user` | `status` goes PENDING -> PAID / FAILED. A PAID order containing a book is what entitles a buyer to read it. |
 | `order_items` | `order_id`, `book_id`, `vendor_profile_id`, `price`, `vendor_earning`, `platform_commission` | FK `order_id ON DELETE CASCADE` | One row per book in the order; keeps the money split at the moment of sale. |
-| `payments` | `transaction_id`, `payment_gateway`, `amount`, `status`, `order_id`, `idempotency_key` | `UNIQUE(transaction_id)`, **`uk_payments_user_idempotency_key`** = `UNIQUE(user_id, idempotency_key) WHERE idempotency_key IS NOT NULL` (V5), `idx_payments_user` | `transaction_id` is the idempotency key for webhooks; the row is locked with `SELECT ... FOR UPDATE` while a webhook is processed. `idempotency_key` is the client's key for checkout, so a retried "Buy" cannot create a second order. |
+| `payments` | `transaction_id`, `payment_gateway`, `amount`, `status`, `order_id`, `idempotency_key`, `cart_fingerprint` | `UNIQUE(transaction_id)`, **`uk_payments_user_idempotency_key`** = `UNIQUE(user_id, idempotency_key) WHERE idempotency_key IS NOT NULL` (V5), `idx_payments_user_cart_fingerprint` = `(user_id, cart_fingerprint, created_at)` (V6), `idx_payments_user` | `transaction_id` is the idempotency key for webhooks; the row is locked with `SELECT ... FOR UPDATE` while a webhook is processed. `idempotency_key` is the client's key for checkout, so a retried "Buy" cannot create a second order. `cart_fingerprint` (SHA-256 of sorted book ids + gateway) finds a double submit from a client that sent no key; the index makes that "same cart in the last 60 s" lookup cheap. |
 | `commissions` | `vendor_profile_id`, `order_item_id`, `gross_amount`, `platform_commission`, `vendor_earning`, `status` | FKs | The vendor's earnings ledger, shown at `GET /api/vendors/me/commissions`. |
 | `subscription_plans` | `name`, `plan_type`, `price`, `duration_days`, `is_active` | - | Plans an admin creates; cached for 10 minutes. |
 | `user_subscriptions` | `user_id`, `plan_id`, `status`, `start_date`, `end_date` | `idx_user_subscriptions_user`, **`uk_one_active_subscription_per_user`** = `UNIQUE(user_id) WHERE status = 'ACTIVE'` (V3) | Partial unique index: a user can have many CANCELLED / EXPIRED rows but never two ACTIVE ones, even if two subscribe calls race. |
@@ -198,7 +198,7 @@ as text.
 | Problem | Technique | Where |
 |---|---|---|
 | Two identical inserts at the same moment | `UNIQUE` constraint / partial unique index; the loser gets `DataIntegrityViolationException`, mapped to `409` | `users`, `vendor_profiles`, `favorites`, `reading_history`, `reviews`, `user_subscriptions`, `books.isbn`, `payments.transaction_id`, `payments(user_id, idempotency_key)` |
-| Two requests changing the same row (money, sessions) | Pessimistic lock `SELECT ... FOR UPDATE` (`@Lock(PESSIMISTIC_WRITE)`) | `PaymentRepository.findByTransactionIdForUpdate`, `RefreshTokenRepository.findByTokenForUpdate`, `OtpRepository.findValidOtpsForUpdate`, `BookRepository.findByIdForUpdate` (review average) |
+| Two requests changing the same row (money, sessions) | Pessimistic lock `SELECT ... FOR UPDATE` (`@Lock(PESSIMISTIC_WRITE)`) | `AppUserRepository.findByIdForUpdate` (checkout without a key), `PaymentRepository.findByTransactionIdForUpdate`, `RefreshTokenRepository.findByTokenForUpdate`, `OtpRepository.findValidOtpsForUpdate`, `BookRepository.findByIdForUpdate` (review average) |
 | Counters incremented by many users at once | Atomic SQL `UPDATE books SET view_count = view_count + 1` (no read-modify-write) | `BookRepository.incrementViewCount`, `incrementTotalSales` |
 | Saving one field of a stale entity overwrites others | `@DynamicUpdate` on `Book`: the UPDATE contains only changed columns | `entity/Book.java` |
 | An exception must not undo a security write | `@Transactional(noRollbackFor = AuthenticationException.class)` | `RefreshTokenServiceImpl.rotateRefreshToken`, `OtpServiceImpl.verifyOtp` |
@@ -459,8 +459,9 @@ token on a protected endpoint gives `401`, and a valid token with the wrong role
 - **Who:** Signed in. Audited as `PAYMENT_CHECKOUT`. **Response `201`.**
 - **Request:** `{"bookIds":[3,5],"paymentGateway":"MOCK"}`, optional header `Idempotency-Key: <one new value per purchase attempt>` (at most 100 characters; the React app sends one).
 - **Response:** `PaymentResponse` `{id, orderId, orderNumber, paymentGateway, transactionId, amount, currency:"INR", status}`
-- **Flow:** `PaymentController.checkout()` -> `PaymentServiceImpl.initiateCheckout()` -> `PaymentRepository.findByUserIdAndIdempotencyKey()` -> `loadPurchasableBooks()` -> `resolveGateway()` -> `createOrderWithItems()` -> `CommissionServiceImpl.calculateAndRecordCommission()` -> (MOCK) `completeMockPayment()` -> `PaymentRepository.save()`; tables `orders`, `order_items`, `commissions`, `payments`, `books`
+- **Flow:** `PaymentController.checkout()` -> `PaymentServiceImpl.initiateCheckout()` -> `PaymentRepository.findByUserIdAndIdempotencyKey()` -> `resolveGateway()` -> (no key) `findRecentDuplicateCheckout()` -> `AppUserRepository.findByIdForUpdate()` + `PaymentRepository.findRecentSameCart()` -> `loadPurchasableBooks()` -> `createOrderWithItems()` -> `CommissionServiceImpl.calculateAndRecordCommission()` -> (MOCK) `completeMockPayment()` -> `PaymentRepository.save()`; tables `orders`, `order_items`, `commissions`, `payments`, `books`
   1. With an `Idempotency-Key` that this user already used, return the earlier payment and stop (no new order). The retried body is not compared.
+     - **No key sent (server-side fallback):** compute `cartFingerprint()` = SHA-256 of the sorted, de-duplicated book ids + gateway. Lock the buyer's `users` row (`SELECT ... FOR UPDATE`), then look for this user's non-FAILED payment with the same fingerprint created in the last `app.checkout.duplicate-window-seconds` (60). Found -> return it and stop. The lock makes a second checkout of the same user wait until the first commits, so its lookup sees the first payment.
   2. Duplicate ids in the request are removed, so a book cannot be charged twice in one order.
   3. Every book must exist, be published and not deleted, otherwise `404`.
   4. The gateway defaults to MOCK; MOCK is refused (`400`) when `PAYMENT_MOCK_ENABLED=false`.
@@ -468,7 +469,8 @@ token on a protected endpoint gives `401`, and a valid token with the wrong role
   6. For each item the commission is computed with `BigDecimal` (platform = price x rate / 100, HALF_UP to 2 decimals; vendor = price - platform; a book with no vendor gives the platform 100%) and a `commissions` row is written.
   7. MOCK: payment SUCCESS, order PAID, `total_sales` incremented atomically per book, receipt email (published as `EmailRequestedEvent`, sent by `EmailAfterCommitListener` only after the checkout transaction commits). Real gateways: the payment stays PENDING until the webhook.
 - **Transaction:** the whole checkout is **one** `@Transactional`. If anything fails, order, items, commissions and payment all roll back: no half-created orders.
-- **Duplicates / idempotency:** with an `Idempotency-Key`, a retry or double click returns the first payment (`sameKeyTwice_createsOneOrder_andReturnsTheSamePayment`). If two requests with the same key arrive at the same moment, both miss the lookup; the payment row is inserted with `saveAndFlush` before the sale is counted or an email is sent, so the second insert hits `uk_payments_user_idempotency_key`, its whole transaction (order, items, commissions) rolls back and it gets `409` (`parallelDoubleClicksWithOneKey_chargeOnce`). The key is unique per user, so two users can use the same value. Without a key, every call is a new order.
+- **Duplicates / idempotency:** with an `Idempotency-Key`, a retry or double click returns the first payment (`sameKeyTwice_createsOneOrder_andReturnsTheSamePayment`). If two requests with the same key arrive at the same moment, both miss the lookup; the payment row is inserted with `saveAndFlush` before the sale is counted or an email is sent, so the second insert hits `uk_payments_user_idempotency_key`, its whole transaction (order, items, commissions) rolls back and it gets `409` (`parallelDoubleClicksWithOneKey_chargeOnce`). The key is unique per user, so two users can use the same value. **Without a key**, the same cart from the same user within 60 seconds returns the first payment (`withoutKey_sameCartTwice_returnsTheFirstPayment`); six parallel submits all get `201` with the same transaction id and only one order exists (`withoutKey_parallelDoubleSubmit_createsOneOrder`; it fails if the user-row lock is removed). A different cart, the same cart after 60 seconds, or a retry after a FAILED payment is a new order (`withoutKey_differentCart_orAfterTheWindow_orAfterAFailure_isANewOrder`).
+- **Why a lock and not a unique constraint for the fallback:** "the same cart within 60 seconds" is a time window, which a unique index cannot express, and a unique "one PENDING order per user" index would not stop MOCK double clicks (MOCK orders are PAID before commit) and would block a user forever behind an abandoned PENDING order. Checkouts of one user are rare, so serialising them costs nothing.
 - **Concurrency:** two buyers of the same book at once -> both sales are counted (`UPDATE ... total_sales + 1`).
 
 #### `POST /api/payments/webhook/{gateway}`
@@ -638,6 +640,7 @@ All settings live in `application.properties` and can be overridden with environ
 | `AWS_MOCK_ENABLED` | `true` | log instead of calling S3 / SES / SNS |
 | `GOOGLE_GENAI_API_KEY` | empty | enables the admin AI endpoint |
 | `SEED_DEMO_DATA` | `true` | demo accounts with public passwords; disable wherever real users exist |
+| `CHECKOUT_DUPLICATE_WINDOW_SECONDS` | `60` | without an Idempotency-Key, the same cart again within this time returns the first payment |
 | `APP_CORS_ALLOWED_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | browser origins allowed to call the API |
 
 ### 6.7 Frontend (React)
@@ -714,7 +717,7 @@ These are local demo accounts only. Set `SEED_DEMO_DATA=false` anywhere real use
 cd backend
 mvn -B verify      # needs Docker: Testcontainers starts PostgreSQL 16 and Redis 7
 ```
-125 tests. Integration tests extend `BaseIntegrationTest`: one PostgreSQL and one Redis container per
+128 tests. Integration tests extend `BaseIntegrationTest`: one PostgreSQL and one Redis container per
 run, schema built by the real Flyway migrations and validated by Hibernate, and every test starts from
 truncated tables and an empty Redis. Real engines are used (not H2) because the behaviour under test
 depends on them: `FOR UPDATE`, unique and partial indexes, Lua scripts, TTLs. Coverage report:
@@ -734,7 +737,7 @@ depends on them: `FOR UPDATE`, unique and partial indexes, Lua scripts, TTLs. Co
 | `catalog/ContentAccessIntegrationTest`, `subscription/SubscriptionIntegrationTest` | paid file URL only for buyers / subscribers / owners / admins; path traversal blocked; plan cache |
 | `security/PaymentWebhookIdempotencyIntegrationTest`, `security/PaymentWebhookSecurityIntegrationTest` | signature, timestamp, tampering, duplicate and concurrent duplicate deliveries, checkout + commission |
 | `concurrency/DuplicateProtectionIntegrationTest` | one review per user and book, one ACTIVE subscription, one book per ISBN; parallel requests leave 1 row and get 409 |
-| `concurrency/CheckoutIdempotencyIntegrationTest` | same Idempotency-Key = one order and the same payment, also under parallel double clicks; keys are per user |
+| `concurrency/CheckoutIdempotencyIntegrationTest` | same Idempotency-Key = one order and the same payment, also under parallel double clicks; keys are per user; without a key the same cart within 60 s (also 6 parallel submits) = one order, different cart / after the window / after a failure = new order |
 | `concurrency/ReviewAverageIntegrationTest` | two simultaneous reviews both count in the average; deleting the last review resets it to 0 |
 | `concurrency/BookCounterLostUpdateIntegrationTest` | counters do not lose concurrent increments; readers can save progress |
 | `otp/OtpServiceIntegrationTest` | single use, 3-attempt lock (also under parallel guesses), newest code only, 5 per hour |
@@ -776,8 +779,10 @@ tools (`devDependencies`); nginx serves the compiled files.
 
 - **No real Stripe / Razorpay checkout.** The MOCK gateway completes payment instantly. Real gateways'
   webhooks are verified if a secret is set, but creating a checkout session is not implemented.
-- **Checkout idempotency is opt-in.** A client that sends no `Idempotency-Key` gets a new order per
-  call, and a retry with a used key is not compared with the first request's body.
+- **Checkout without a key relies on a 60-second window.** A client that sends no `Idempotency-Key`
+  is protected only against the same cart within `app.checkout.duplicate-window-seconds`; a user who
+  really wants to buy the same cart twice within a minute gets the first payment back. A retry with a
+  used key is not compared with the first request's body.
 - **No optimistic locking (`@Version`).** Concurrent edits of the same book: last write wins.
 - **Access-token revocation is per token.** Logout / logout-all deny-list only the token sent with
   the call; other devices' access tokens live until expiry (max 15 minutes) after logout-all. While

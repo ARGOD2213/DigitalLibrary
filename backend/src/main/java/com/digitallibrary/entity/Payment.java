@@ -49,6 +49,10 @@ public class Payment {
     @Column(name = "idempotency_key", length = 100)
     private String idempotencyKey;
 
+    /** SHA-256 of sorted book ids + gateway; finds a double submit when no key was sent (V6). */
+    @Column(name = "cart_fingerprint", length = 64)
+    private String cartFingerprint;
+
     @Column(name = "created_at", nullable = false, updatable = false)
     private LocalDateTime createdAt;
 
@@ -103,6 +107,8 @@ public class Payment {
     public void setRawResponse(String rawResponse) { this.rawResponse = rawResponse; }
     public String getIdempotencyKey() { return idempotencyKey; }
     public void setIdempotencyKey(String idempotencyKey) { this.idempotencyKey = idempotencyKey; }
+    public String getCartFingerprint() { return cartFingerprint; }
+    public void setCartFingerprint(String cartFingerprint) { this.cartFingerprint = cartFingerprint; }
 
     public LocalDateTime getCreatedAt() { return createdAt; }
     public void setCreatedAt(LocalDateTime createdAt) { this.createdAt = createdAt; }

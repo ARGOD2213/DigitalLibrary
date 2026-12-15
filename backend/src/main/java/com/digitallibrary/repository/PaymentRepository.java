@@ -10,6 +10,8 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
 
+import java.time.LocalDateTime;
+import java.util.List;
 import java.util.Optional;
 
 @Repository
@@ -29,4 +31,11 @@ public interface PaymentRepository extends JpaRepository<Payment, Long> {
 
     /** The earlier checkout this user made with the same Idempotency-Key, if any. */
     Optional<Payment> findByUserIdAndIdempotencyKey(Long userId, String idempotencyKey);
+
+    /** This user's non-failed payments for the same cart created after {@code since}, newest first. */
+    @Query("SELECT p FROM Payment p WHERE p.user.id = :userId AND p.cartFingerprint = :cartFingerprint"
+            + " AND p.status <> 'FAILED' AND p.createdAt > :since ORDER BY p.createdAt DESC")
+    List<Payment> findRecentSameCart(@Param("userId") Long userId,
+                                     @Param("cartFingerprint") String cartFingerprint,
+                                     @Param("since") LocalDateTime since);
 }

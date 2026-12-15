@@ -272,8 +272,24 @@ purchase attempt). `initiateCheckout` first looks for this user's payment with t
 key and returns it. Two requests at the same instant both miss the lookup, so the
 payment row is inserted early with `saveAndFlush`; the second one hits the partial
 unique index `UNIQUE(user_id, idempotency_key)`, its whole transaction rolls back and
-it answers 409 (`parallelDoubleClicksWithOneKey_chargeOnce`). Without a key, each call
-is still a new order; that is the documented opt-in limit.
+it answers 409 (`parallelDoubleClicksWithOneKey_chargeOnce`).
+
+**And if the client sends no key?**
+Server-side fallback in `PaymentServiceImpl.findRecentDuplicateCheckout`: compute a cart
+fingerprint (SHA-256 of sorted book ids + gateway), lock the buyer's `users` row with
+`SELECT ... FOR UPDATE`, then look for a non-failed payment of this user with the same
+fingerprint from the last 60 seconds. If found, return it. The lock is what makes it
+race-safe: the second request waits for the first to commit, then its query sees the
+first payment. `withoutKey_parallelDoubleSubmit_createsOneOrder` sends six at once and
+gets one order (it fails if the lock line is removed). V6 adds the column and an index
+`(user_id, cart_fingerprint, created_at)`.
+
+**Why not a unique constraint on (user_id) WHERE status = 'PENDING'?**
+MOCK checkout turns the order PAID inside the same transaction, so two parallel MOCK
+checkouts would both pass that index. It would also block a user forever behind an
+abandoned PENDING order. A time window cannot be a unique index; a short per-user
+lock is simpler and correct. Trade-off: buying the exact same cart twice within 60 s
+returns the first payment.
 
 ## Rate limiting
 
@@ -320,7 +336,7 @@ go to a queue.
 
 - Flyway owns the schema (`V1__init_schema.sql`, `V2__refresh_token_families.sql`,
   `V3__duplicate_guards.sql`, `V4__unique_book_isbn.sql`,
-  `V5__checkout_idempotency_key.sql`);
+  `V5__checkout_idempotency_key.sql`, `V6__checkout_cart_fingerprint.sql`);
   Hibernate runs with `ddl-auto=validate`. Tests run the real migrations on
   PostgreSQL 16, so entity/migration drift fails the build.
 - V2 deletes existing refresh tokens because they were stored in plaintext without a
@@ -346,7 +362,7 @@ go to a queue.
 ## Known gaps (honest answers)
 
 - No real Stripe/Razorpay checkout-session creation; MOCK gateway is the demo path.
-- Checkout idempotency is opt-in (no key = new order each time); no `@Version` optimistic locking anywhere.
+- Checkout without an Idempotency-Key is protected only by the 60-second same-cart window; no `@Version` optimistic locking anywhere.
 - Logout-all deny-lists only the caller's access token; other devices' access tokens
   live until expiry (max 15 min). The deny-list is skipped while Redis is down (fail-open).
 - Emails are sent after commit but with no retry: an SES failure after commit loses

@@ -43,6 +43,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.TreeSet;
 import java.util.UUID;
 
 @Service
@@ -68,6 +69,10 @@ public class PaymentServiceImpl implements PaymentService {
 
     @Value("${app.payment.webhook-secret.mock:}")
     private String mockWebhookSecret;
+
+    /** Without an Idempotency-Key, the same cart again within this many seconds is a double submit. */
+    @Value("${app.checkout.duplicate-window-seconds:60}")
+    private long duplicateWindowSeconds;
 
     /** MOCK checkout completes instantly with no money moving; switch off where real payments are taken. */
     @Value("${app.payment.mock-gateway-enabled:true}")
@@ -108,6 +113,10 @@ public class PaymentServiceImpl implements PaymentService {
      * the same key at the same moment both miss the lookup; the unique index
      * uk_payments_user_idempotency_key rejects the second insert, its whole transaction
      * rolls back and it gets 409, so the order is still created only once.
+     *
+     * <p>No key sent: server-side fallback, see {@link #findRecentDuplicateCheckout}. The same
+     * cart from the same user within app.checkout.duplicate-window-seconds returns the first
+     * payment instead of creating a second order.
      */
     @Override
     @Transactional
@@ -125,8 +134,18 @@ public class PaymentServiceImpl implements PaymentService {
             }
         }
 
-        List<Book> books = loadPurchasableBooks(request.getBookIds());
         String gateway = resolveGateway(request.getPaymentGateway());
+        String cartFingerprint = cartFingerprint(request.getBookIds(), gateway);
+        if (key == null) {
+            Optional<Payment> duplicate = findRecentDuplicateCheckout(user, cartFingerprint);
+            if (duplicate.isPresent()) {
+                log.info("Checkout without key repeated the same cart within {} s; returning payment {}",
+                        duplicateWindowSeconds, duplicate.get().getTransactionId());
+                return PaymentResponse.fromEntity(duplicate.get());
+            }
+        }
+
+        List<Book> books = loadPurchasableBooks(request.getBookIds());
 
         BigDecimal totalAmount = BigDecimal.ZERO;
         for (Book book : books) {
@@ -140,6 +159,7 @@ public class PaymentServiceImpl implements PaymentService {
         payment.setOrder(order);
         payment.setPaymentIntentId("pi_" + UUID.randomUUID().toString().replace("-", "").substring(0, 24));
         payment.setIdempotencyKey(key);
+        payment.setCartFingerprint(cartFingerprint);
         if (key != null) {
             // Insert now: a parallel request with the same key fails here, before any sale
             // is counted or a receipt email is sent.
@@ -154,6 +174,50 @@ public class PaymentServiceImpl implements PaymentService {
         log.info("Checkout initiated for user {} with order {} and payment {}",
                 userEmail, order.getOrderNumber(), transactionId);
         return PaymentResponse.fromEntity(savedPayment);
+    }
+
+    /**
+     * Double-submit protection for clients that send no Idempotency-Key.
+     *
+     * <p>1. Lock this user's row (SELECT ... FOR UPDATE). A second checkout of the same
+     * user now waits here until the first one commits or rolls back.
+     * <p>2. Look for a payment of this user with the same cart fingerprint, created in the
+     * last duplicateWindowSeconds, that did not fail. Because the second request only runs
+     * this query after the first has committed, it sees the first payment and returns it.
+     *
+     * <p>Why a lock on the user row and not a unique index: "same cart within 60 seconds"
+     * is a time window, which a unique index cannot express. Checkouts of one user are
+     * rare, so making them wait for each other costs nothing in practice.
+     */
+    private Optional<Payment> findRecentDuplicateCheckout(AppUser user, String cartFingerprint) {
+        appUserRepository.findByIdForUpdate(user.getId());
+
+        LocalDateTime since = LocalDateTime.now().minusSeconds(duplicateWindowSeconds);
+        List<Payment> recent = paymentRepository.findRecentSameCart(user.getId(), cartFingerprint, since);
+        if (recent.isEmpty()) {
+            return Optional.empty();
+        }
+        return Optional.of(recent.get(0));
+    }
+
+    /**
+     * Same books (in any order, duplicates ignored) + same gateway = same fingerprint.
+     * SHA-256 hex keeps the column a fixed 64 characters however big the cart is.
+     */
+    private String cartFingerprint(List<Long> bookIds, String gateway) {
+        TreeSet<Long> sortedIds = new TreeSet<>();
+        for (Long bookId : bookIds) {
+            if (bookId != null) {
+                sortedIds.add(bookId);
+            }
+        }
+        String cart = sortedIds + "|" + gateway;
+        try {
+            byte[] hash = MessageDigest.getInstance("SHA-256").digest(cart.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(hash);
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 not available", e);
+        }
     }
 
     /** Blank means "no key"; keys longer than the column are rejected with 400. */
