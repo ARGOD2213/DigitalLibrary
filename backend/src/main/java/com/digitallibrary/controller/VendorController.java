@@ -26,6 +26,7 @@ public class VendorController {
 
     @PostMapping("/apply")
     @PreAuthorize("isAuthenticated()")
+    @com.digitallibrary.audit.Audited(action = "VENDOR_APPLY", entity = "VendorProfile")
     public ResponseEntity<ApiResponse<VendorResponse>> applyForVendor(
             @Valid @RequestBody VendorApplicationRequest request,
             Principal principal) {
@@ -52,6 +53,7 @@ public class VendorController {
 
     @PutMapping("/{id}/approve")
     @PreAuthorize("hasRole('ADMIN')")
+    @com.digitallibrary.audit.Audited(action = "VENDOR_APPROVE", entity = "VendorProfile")
     public ResponseEntity<ApiResponse<VendorResponse>> approveVendor(
             @PathVariable Long id,
             @RequestBody(required = false) VendorStatusUpdateRequest request) {
@@ -62,6 +64,7 @@ public class VendorController {
 
     @PutMapping("/{id}/reject")
     @PreAuthorize("hasRole('ADMIN')")
+    @com.digitallibrary.audit.Audited(action = "VENDOR_REJECT", entity = "VendorProfile")
     public ResponseEntity<ApiResponse<VendorResponse>> rejectVendor(
             @PathVariable Long id,
             @RequestBody(required = false) VendorStatusUpdateRequest request) {

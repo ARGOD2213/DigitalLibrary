@@ -63,6 +63,7 @@ public class VendorServiceImpl implements VendorService {
     }
 
     @Override
+    @Transactional(readOnly = true)
     public VendorResponse getVendorProfile(String userEmail) {
         VendorProfile profile = vendorProfileRepository.findByUserEmail(userEmail)
                 .orElseThrow(() -> new ResourceNotFoundException("Vendor profile not found for this user"));
@@ -70,6 +71,7 @@ public class VendorServiceImpl implements VendorService {
     }
 
     @Override
+    @Transactional(readOnly = true)
     public PageResponse<VendorResponse> getPendingApplications(int page, int size) {
         Page<VendorProfile> profiles = vendorProfileRepository.findByStatus("PENDING", PageRequest.of(page, size, Sort.by(Sort.Direction.ASC, "createdAt")));
         return PageResponse.fromPage(profiles.map(VendorResponse::fromEntity));
@@ -80,6 +82,11 @@ public class VendorServiceImpl implements VendorService {
     public VendorResponse approveVendor(Long vendorId, BigDecimal commissionRate) {
         VendorProfile profile = vendorProfileRepository.findById(vendorId)
                 .orElseThrow(() -> new ResourceNotFoundException("Vendor application not found"));
+
+        if (commissionRate != null
+                && (commissionRate.signum() < 0 || commissionRate.compareTo(new BigDecimal("100")) > 0)) {
+            throw new IllegalArgumentException("Commission rate must be between 0 and 100 percent");
+        }
 
         profile.setStatus("APPROVED");
         profile.setApprovedAt(LocalDateTime.now());
@@ -124,6 +131,7 @@ public class VendorServiceImpl implements VendorService {
     }
 
     @Override
+    @Transactional(readOnly = true)
     public PageResponse<BookResponse> getVendorBooks(String userEmail, int page, int size) {
         Pageable pageable = PageRequest.of(page, size, Sort.by(Sort.Direction.DESC, "createdAt"));
         Page<com.digitallibrary.entity.Book> books = bookRepository.findByVendorProfileUserEmailAndDeletedAtIsNull(userEmail, pageable);
@@ -131,6 +139,7 @@ public class VendorServiceImpl implements VendorService {
     }
 
     @Override
+    @Transactional(readOnly = true)
     public PageResponse<CommissionResponse> getVendorCommissions(String userEmail, int page, int size) {
         Pageable pageable = PageRequest.of(page, size, Sort.by(Sort.Direction.DESC, "createdAt"));
         Page<com.digitallibrary.entity.Commission> commissions = commissionRepository.findByVendorProfileUserEmail(userEmail, pageable);
