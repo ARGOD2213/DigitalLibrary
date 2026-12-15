@@ -2,6 +2,7 @@ package com.digitallibrary.service.impl;
 
 import com.digitallibrary.dto.*;
 import com.digitallibrary.entity.*;
+import com.digitallibrary.exception.ForbiddenException;
 import com.digitallibrary.exception.ResourceNotFoundException;
 import com.digitallibrary.repository.*;
 import com.digitallibrary.service.LibraryEngagementService;
@@ -13,9 +14,9 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
-import java.util.Collections;
+import java.util.ArrayList;
 import java.util.List;
-import java.util.stream.Collectors;
+import java.util.Optional;
 
 @Service
 public class LibraryEngagementServiceImpl implements LibraryEngagementService {
@@ -40,23 +41,26 @@ public class LibraryEngagementServiceImpl implements LibraryEngagementService {
 
     // ─── REVIEWS ───────────────────────────────────────────────────────────────
 
+    /**
+     * One review per user per book: posting again UPDATES the existing review instead
+     * of creating a second one (an "upsert"), so a double-click cannot add two reviews.
+     */
     @Override
     @Transactional
     public ReviewResponse addReview(String userEmail, Long bookId, CreateReviewRequest request) {
         AppUser user = getUser(userEmail);
         Book book = getBook(bookId);
 
-        if (reviewRepository.existsByUserIdAndBookId(user.getId(), bookId)) {
-            // Update existing review
-            Review existing = reviewRepository.findByUserIdAndBookId(user.getId(), bookId).get();
-            existing.setRating(request.getRating());
-            existing.setComment(request.getComment());
-            Review saved = reviewRepository.save(existing);
-            updateBookAverageRating(book);
-            return ReviewResponse.fromEntity(saved);
+        Optional<Review> existing = reviewRepository.findByUserIdAndBookId(user.getId(), bookId);
+        Review review;
+        if (existing.isPresent()) {
+            review = existing.get();
+            review.setRating(request.getRating());
+            review.setComment(request.getComment());
+        } else {
+            review = new Review(user, book, request.getRating(), request.getComment());
         }
 
-        Review review = new Review(user, book, request.getRating(), request.getComment());
         Review saved = reviewRepository.save(review);
         updateBookAverageRating(book);
         return ReviewResponse.fromEntity(saved);
@@ -84,7 +88,8 @@ public class LibraryEngagementServiceImpl implements LibraryEngagementService {
         Review review = reviewRepository.findById(reviewId)
                 .orElseThrow(() -> new ResourceNotFoundException("Review not found"));
         if (!review.getUser().getId().equals(user.getId())) {
-            throw new com.digitallibrary.exception.ForbiddenException("You can only delete your own reviews");
+            // Ownership check: being logged in is not enough, it must be YOUR review (403 otherwise).
+            throw new ForbiddenException("You can only delete your own reviews");
         }
         reviewRepository.delete(review);
         updateBookAverageRating(review.getBook());
@@ -97,6 +102,8 @@ public class LibraryEngagementServiceImpl implements LibraryEngagementService {
     public void addFavorite(String userEmail, Long bookId) {
         AppUser user = getUser(userEmail);
         Book book = getBook(bookId);
+        // Idempotent: favouriting twice is fine and keeps one row. The UNIQUE (user_id, book_id)
+        // constraint is the real guard if two requests race past this check at the same time.
         if (!favoriteRepository.existsByUserIdAndBookId(user.getId(), bookId)) {
             favoriteRepository.save(new Favorite(user, book));
         }
@@ -114,7 +121,7 @@ public class LibraryEngagementServiceImpl implements LibraryEngagementService {
         AppUser user = getUser(userEmail);
         Page<Favorite> favorites = favoriteRepository.findByUserId(
                 user.getId(), PageRequest.of(page, size, Sort.by(Sort.Direction.DESC, "createdAt")));
-        return PageResponse.fromPage(favorites.map(f -> BookResponse.fromEntity(f.getBook())));
+        return PageResponse.fromPage(favorites.map(favorite -> BookResponse.fromEntity(favorite.getBook())));
     }
 
     @Override
@@ -131,20 +138,28 @@ public class LibraryEngagementServiceImpl implements LibraryEngagementService {
         AppUser user = getUser(userEmail);
         Book book = getBook(bookId);
 
-        ReadingHistory rh = readingHistoryRepository.findByUserIdAndBookId(user.getId(), bookId)
-                .orElseGet(() -> new ReadingHistory(user, book, lastPage, progress));
+        // One row per (user, book), enforced by UNIQUE uk_user_book_history: update it if it exists.
+        Optional<ReadingHistory> existing = readingHistoryRepository.findByUserIdAndBookId(user.getId(), bookId);
+        ReadingHistory history;
+        boolean firstTimeReading;
+        if (existing.isPresent()) {
+            history = existing.get();
+            firstTimeReading = false;
+        } else {
+            history = new ReadingHistory(user, book, lastPage, progress);
+            firstTimeReading = true;
+        }
 
-        rh.setLastPageRead(lastPage);
-        rh.setProgressPercentage(progress);
-        rh.setLastReadAt(LocalDateTime.now());
+        history.setLastPageRead(lastPage);
+        history.setProgressPercentage(progress);
+        history.setLastReadAt(LocalDateTime.now());
 
-        // Increment book view count on first-time read
-        if (rh.getId() == null) {
+        if (firstTimeReading) {
             book.setViewCount(book.getViewCount() + 1);
             bookRepository.save(book);
         }
 
-        ReadingHistory saved = readingHistoryRepository.save(rh);
+        ReadingHistory saved = readingHistoryRepository.save(history);
         return ReadingHistoryResponse.fromEntity(saved);
     }
 
@@ -158,36 +173,25 @@ public class LibraryEngagementServiceImpl implements LibraryEngagementService {
 
     // ─── RECOMMENDATIONS ────────────────────────────────────────────────────────
 
+    /**
+     * Simple content-based recommendation: take a category the user has read and return
+     * the best-rated published books in it. No history (or nothing found) = most sold books.
+     */
     @Override
     public List<BookResponse> getRecommendations(String userEmail, int limit) {
         AppUser user = getUser(userEmail);
-
-        // Get categories from user reading history
         List<String> readCategories = readingHistoryRepository.findReadCategoriesByUserId(user.getId());
 
         if (readCategories.isEmpty()) {
-            // Fallback: return popular books
-            return bookRepository.findPopularBooks(PageRequest.of(0, limit))
-                    .stream()
-                    .map(BookResponse::fromEntity)
-                    .collect(Collectors.toList());
+            return toBookResponses(bookRepository.findPopularBooks(PageRequest.of(0, limit)).getContent());
         }
 
-        // Recommend published, non-deleted books from categories the user reads — ordered by rating
         String primaryCategory = readCategories.get(0);
-        Page<Book> recommendations = bookRepository.findRecommendedByCategory(
-                primaryCategory, PageRequest.of(0, limit));
-
+        Page<Book> recommendations = bookRepository.findRecommendedByCategory(primaryCategory, PageRequest.of(0, limit));
         if (recommendations.isEmpty()) {
-            return bookRepository.findPopularBooks(PageRequest.of(0, limit))
-                    .stream()
-                    .map(BookResponse::fromEntity)
-                    .collect(Collectors.toList());
+            return toBookResponses(bookRepository.findPopularBooks(PageRequest.of(0, limit)).getContent());
         }
-
-        return recommendations.stream()
-                .map(BookResponse::fromEntity)
-                .collect(Collectors.toList());
+        return toBookResponses(recommendations.getContent());
     }
 
     // ─── HELPERS ───────────────────────────────────────────────────────────────
@@ -202,6 +206,15 @@ public class LibraryEngagementServiceImpl implements LibraryEngagementService {
                 .orElseThrow(() -> new ResourceNotFoundException("Book not found"));
     }
 
+    private List<BookResponse> toBookResponses(List<Book> books) {
+        List<BookResponse> responses = new ArrayList<>();
+        for (Book book : books) {
+            responses.add(BookResponse.fromEntity(book));
+        }
+        return responses;
+    }
+
+    /** Recomputes the average with SQL AVG() over moderated reviews and stores it on the book. */
     private void updateBookAverageRating(Book book) {
         Double avg = reviewRepository.getAverageRatingByBookId(book.getId());
         if (avg != null) {

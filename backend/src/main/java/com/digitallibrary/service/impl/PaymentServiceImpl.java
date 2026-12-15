@@ -3,15 +3,23 @@ package com.digitallibrary.service.impl;
 import com.digitallibrary.dto.CheckoutRequest;
 import com.digitallibrary.dto.PageResponse;
 import com.digitallibrary.dto.PaymentResponse;
-import com.digitallibrary.entity.*;
+import com.digitallibrary.entity.AppUser;
+import com.digitallibrary.entity.Book;
+import com.digitallibrary.entity.Order;
+import com.digitallibrary.entity.OrderItem;
+import com.digitallibrary.entity.Payment;
 import com.digitallibrary.exception.AuthenticationException;
 import com.digitallibrary.exception.ResourceNotFoundException;
-import com.digitallibrary.repository.*;
+import com.digitallibrary.repository.AppUserRepository;
+import com.digitallibrary.repository.BookRepository;
+import com.digitallibrary.repository.OrderRepository;
+import com.digitallibrary.repository.PaymentRepository;
 import com.digitallibrary.service.AwsNotificationService;
 import com.digitallibrary.service.CommissionService;
 import com.digitallibrary.service.PaymentService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.beans.factory.annotation.Value;
@@ -28,7 +36,9 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Instant;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.HexFormat;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
@@ -78,82 +88,124 @@ public class PaymentServiceImpl implements PaymentService {
         this.awsNotificationService = awsNotificationService;
     }
 
+    /**
+     * Creates an order + payment for the requested books.
+     *
+     * <p>Everything runs in ONE transaction: if any step fails (a book is missing,
+     * the commission insert fails, ...) the order, its items, the commissions and the
+     * payment are all rolled back together, so there is never a half-created order.
+     *
+     * <p>Gateway MOCK completes the payment immediately (demo mode). Real gateways
+     * leave the payment PENDING; it becomes SUCCESS later via {@link #handleWebhook}.
+     */
     @Override
     @Transactional
     public PaymentResponse initiateCheckout(String userEmail, CheckoutRequest request) {
         AppUser user = appUserRepository.findByEmail(userEmail)
                 .orElseThrow(() -> new ResourceNotFoundException("User not found"));
-
-        List<Long> requestedIds = request.getBookIds().stream().distinct().toList();
-        List<Book> books = bookRepository.findAllById(requestedIds).stream()
-                .filter(b -> b.getDeletedAt() == null && b.isPublished())
-                .toList();
-        if (books.size() != requestedIds.size()) {
-            throw new ResourceNotFoundException("One or more books are not available for purchase");
-        }
-        String gateway = request.getPaymentGateway() != null
-                ? request.getPaymentGateway().toUpperCase(Locale.ROOT) : "MOCK";
-        if ("MOCK".equals(gateway) && !mockGatewayEnabled) {
-            throw new IllegalArgumentException("The MOCK payment gateway is disabled");
-        }
+        List<Book> books = loadPurchasableBooks(request.getBookIds());
+        String gateway = resolveGateway(request.getPaymentGateway());
 
         BigDecimal totalAmount = BigDecimal.ZERO;
         for (Book book : books) {
             totalAmount = totalAmount.add(book.getPrice());
         }
 
-        // Create order
+        Order order = createOrderWithItems(user, books, totalAmount);
+
+        String transactionId = "TXN-" + UUID.randomUUID().toString().substring(0, 12).toUpperCase();
+        Payment payment = new Payment(user, gateway, transactionId, totalAmount, "INR", "PENDING");
+        payment.setOrder(order);
+        payment.setPaymentIntentId("pi_" + UUID.randomUUID().toString().replace("-", "").substring(0, 24));
+
+        if ("MOCK".equalsIgnoreCase(gateway)) {
+            completeMockPayment(payment, order, books, user);
+        }
+
+        Payment savedPayment = paymentRepository.save(payment);
+        log.info("Checkout initiated for user {} with order {} and payment {}",
+                userEmail, order.getOrderNumber(), transactionId);
+        return PaymentResponse.fromEntity(savedPayment);
+    }
+
+    /**
+     * Loads the requested books and makes sure every one of them can be bought
+     * (exists, not soft-deleted, published). Duplicate ids in the request are ignored,
+     * so the same book cannot be charged twice in one order.
+     */
+    private List<Book> loadPurchasableBooks(List<Long> requestedBookIds) {
+        List<Long> uniqueIds = new ArrayList<>(new LinkedHashSet<>(requestedBookIds));
+
+        List<Book> purchasable = new ArrayList<>();
+        for (Book book : bookRepository.findAllById(uniqueIds)) {
+            if (book.getDeletedAt() == null && book.isPublished()) {
+                purchasable.add(book);
+            }
+        }
+        if (purchasable.size() != uniqueIds.size()) {
+            throw new ResourceNotFoundException("One or more books are not available for purchase");
+        }
+        return purchasable;
+    }
+
+    /** Upper-cases the gateway name (default MOCK) and refuses MOCK when it is switched off. */
+    private String resolveGateway(String requestedGateway) {
+        String gateway;
+        if (requestedGateway != null) {
+            gateway = requestedGateway.toUpperCase(Locale.ROOT);
+        } else {
+            gateway = "MOCK";
+        }
+        if ("MOCK".equals(gateway) && !mockGatewayEnabled) {
+            throw new IllegalArgumentException("The MOCK payment gateway is disabled");
+        }
+        return gateway;
+    }
+
+    /**
+     * Saves a PENDING order with one item per book, records the vendor commission for
+     * each item and stores the platform's total fee on the order.
+     */
+    private Order createOrderWithItems(AppUser user, List<Book> books, BigDecimal totalAmount) {
         String orderNumber = "ORD-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
         Order order = new Order(orderNumber, user, totalAmount);
         order.setStatus("PENDING");
         Order savedOrder = orderRepository.save(order);
 
-        // Create order items, flush so they are persisted (cascade from the managed order),
-        // then record commissions, which reference the persisted items.
         for (Book book : books) {
             OrderItem item = new OrderItem(savedOrder, book, book.getVendorProfile(),
                     book.getPrice(), BigDecimal.ZERO, BigDecimal.ZERO);
             savedOrder.getItems().add(item);
         }
+        // Flush so the items get their ids (cascade from the order) before the
+        // commission rows, which reference order_items.id, are inserted.
         orderRepository.flush();
-        for (OrderItem item : savedOrder.getItems()) {
-            commissionService.calculateAndRecordCommission(item);
-        }
 
-        // Calculate platform fee
         BigDecimal platformFee = BigDecimal.ZERO;
         for (OrderItem item : savedOrder.getItems()) {
+            commissionService.calculateAndRecordCommission(item);
             platformFee = platformFee.add(item.getPlatformCommission());
         }
         savedOrder.setPlatformFee(platformFee);
-        orderRepository.save(savedOrder);
+        return orderRepository.save(savedOrder);
+    }
 
-        // Create payment record (simulating gateway — in production, this would create a Stripe/Razorpay session)
-        String transactionId = "TXN-" + UUID.randomUUID().toString().substring(0, 12).toUpperCase();
-        Payment payment = new Payment(user, gateway, transactionId, totalAmount, "INR", "PENDING");
-        payment.setOrder(savedOrder);
-        payment.setPaymentIntentId("pi_" + UUID.randomUUID().toString().replace("-", "").substring(0, 24));
+    /** Demo gateway: no money moves, the payment succeeds on the spot. */
+    private void completeMockPayment(Payment payment, Order order, List<Book> books, AppUser user) {
+        payment.setStatus("SUCCESS");
+        order.setStatus("PAID");
+        orderRepository.save(order);
 
-        // For MOCK gateway, immediately succeed
-        if ("MOCK".equalsIgnoreCase(gateway)) {
-            payment.setStatus("SUCCESS");
-            savedOrder.setStatus("PAID");
-            orderRepository.save(savedOrder);
-
-            // Atomic increments: concurrent purchases of the same book cannot lose updates
-            for (Book book : books) {
-                bookRepository.incrementTotalSales(book.getId());
-            }
-
-            // Send email receipt
-            String subject = "Payment Confirmation - Digital Library";
-            String body = "Your payment of " + totalAmount + " INR for order " + orderNumber + " was successful. Transaction ID: " + transactionId;
-            awsNotificationService.sendEmail(user.getEmail(), subject, body);
+        // "total_sales = total_sales + 1" runs inside the database, so two buyers
+        // paying for the same book at the same moment are both counted.
+        for (Book book : books) {
+            bookRepository.incrementTotalSales(book.getId());
         }
 
-        Payment savedPayment = paymentRepository.save(payment);
-        log.info("Checkout initiated for user {} with order {} and payment {}", userEmail, orderNumber, transactionId);
-        return PaymentResponse.fromEntity(savedPayment);
+        String subject = "Payment Confirmation - Digital Library";
+        String body = "Your payment of " + payment.getAmount() + " INR for order " + order.getOrderNumber()
+                + " was successful. Transaction ID: " + payment.getTransactionId();
+        awsNotificationService.sendEmail(user.getEmail(), subject, body);
     }
 
     /**
@@ -172,45 +224,55 @@ public class PaymentServiceImpl implements PaymentService {
     @Override
     @Transactional
     public PaymentResponse handleWebhook(String gateway, String payload, String signature) {
+        // 1. Authenticity first: an unsigned or wrongly signed call never reaches the database.
         verifyWebhookSignature(gateway, payload, signature);
         WebhookEvent event = parseWebhook(payload);
 
+        // 2. Row lock: a second delivery of the same event waits here until the first
+        //    one commits, and then sees status SUCCESS below.
         Payment payment = paymentRepository.findByTransactionIdForUpdate(event.transactionId())
-                .orElseThrow(() -> new ResourceNotFoundException("Payment not found for transaction: " + event.transactionId()));
+                .orElseThrow(() -> new ResourceNotFoundException(
+                        "Payment not found for transaction: " + event.transactionId()));
 
         if (!payment.getPaymentGateway().equalsIgnoreCase(gateway)) {
             throw new IllegalArgumentException("Webhook gateway does not match the payment's gateway");
         }
 
+        // 3. Idempotency: SUCCESS is final. Gateways retry webhooks, so a repeat must be
+        //    a harmless no-op (answer 200, change nothing, count no extra sale).
         if ("SUCCESS".equals(payment.getStatus())) {
-            // Already processed: gateways retry webhooks, so this must be a no-op, not a re-count.
             log.info("Webhook for transaction {} ignored: payment already SUCCESS (event status {})",
                     payment.getTransactionId(), event.status());
             return PaymentResponse.fromEntity(payment);
         }
 
         if ("FAILED".equals(event.status())) {
-            payment.setStatus("FAILED");
-            payment.setRawResponse("webhook_failed_at=" + LocalDateTime.now());
-            if (payment.getOrder() != null) {
-                payment.getOrder().setStatus("FAILED");
-            }
-            return PaymentResponse.fromEntity(paymentRepository.save(payment));
+            return markPaymentFailed(payment);
         }
+        return markPaymentSucceeded(payment);
+    }
 
+    private PaymentResponse markPaymentFailed(Payment payment) {
+        payment.setStatus("FAILED");
+        payment.setRawResponse("webhook_failed_at=" + LocalDateTime.now());
+        if (payment.getOrder() != null) {
+            payment.getOrder().setStatus("FAILED");
+        }
+        return PaymentResponse.fromEntity(paymentRepository.save(payment));
+    }
+
+    private PaymentResponse markPaymentSucceeded(Payment payment) {
         payment.setStatus("SUCCESS");
         payment.setRawResponse("webhook_verified_at=" + LocalDateTime.now());
 
-        if (payment.getOrder() != null) {
-            Order order = payment.getOrder();
+        Order order = payment.getOrder();
+        if (order != null) {
             order.setStatus("PAID");
             orderRepository.save(order);
-
             for (OrderItem item : order.getItems()) {
                 bookRepository.incrementTotalSales(item.getBook().getId());
             }
         }
-
         Payment savedPayment = paymentRepository.save(payment);
 
         String subject = "Payment Confirmed - Digital Library";
@@ -241,7 +303,7 @@ public class PaymentServiceImpl implements PaymentService {
                 throw new IllegalArgumentException("Unsupported webhook status: " + status);
             }
             return new WebhookEvent(txn, status);
-        } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+        } catch (JsonProcessingException e) {
             throw new IllegalArgumentException("Malformed webhook payload");
         }
     }

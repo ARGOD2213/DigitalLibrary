@@ -12,6 +12,8 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.LocalDateTime;
 import java.util.List;
@@ -25,6 +27,7 @@ public class OtpServiceImpl implements OtpService {
     private static final int OTP_EXPIRY_MINUTES = 5;
     private static final int MAX_ATTEMPTS = 3;
     private static final int RATE_LIMIT_PER_HOUR = 5;
+    private static final SecureRandom RANDOM = new SecureRandom();
 
     private final OtpRepository otpRepository;
     private final AwsNotificationService notificationService;
@@ -40,15 +43,18 @@ public class OtpServiceImpl implements OtpService {
     @Override
     @Transactional
     public void generateAndSendOtp(AppUser user, String target, String type, String channel) {
-        // Rate limiting: max 5 OTPs per target per hour
+        // Per-target limit (5 per hour), on top of the per-IP RateLimitFilter: stops someone
+        // from flooding one phone number or inbox from many IP addresses.
         long recentCount = otpRepository.countRecentOtps(target, type, LocalDateTime.now().minusHours(1));
         if (recentCount >= RATE_LIMIT_PER_HOUR) {
             throw new AuthenticationException("Too many OTP requests. Please try again later.");
         }
 
-        // Expire all existing active OTPs for this target+type
+        // Only the newest code may work: older unused codes for this target+type are retired.
         List<Otp> existingOtps = otpRepository.findValidOtps(target, type, LocalDateTime.now());
-        existingOtps.forEach(otp -> otp.setUsed(true));
+        for (Otp oldOtp : existingOtps) {
+            oldOtp.setUsed(true);
+        }
         otpRepository.saveAll(existingOtps);
 
         // Generate new OTP
@@ -94,9 +100,10 @@ public class OtpServiceImpl implements OtpService {
         // Increment attempt count
         latestOtp.setAttemptCount(latestOtp.getAttemptCount() + 1);
 
-        boolean matches = code != null && java.security.MessageDigest.isEqual(
-                latestOtp.getCode().getBytes(java.nio.charset.StandardCharsets.UTF_8),
-                code.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        // Constant-time comparison: response time does not leak how many digits were right.
+        boolean matches = code != null && MessageDigest.isEqual(
+                latestOtp.getCode().getBytes(StandardCharsets.UTF_8),
+                code.getBytes(StandardCharsets.UTF_8));
         if (!matches) {
             otpRepository.save(latestOtp);
             int remainingAttempts = MAX_ATTEMPTS - latestOtp.getAttemptCount();
@@ -115,8 +122,6 @@ public class OtpServiceImpl implements OtpService {
     public void resendOtp(AppUser user, String target, String type, String channel) {
         generateAndSendOtp(user, target, type, channel);
     }
-
-    private static final SecureRandom RANDOM = new SecureRandom();
 
     private String generateOtpCode() {
         int otp = 100000 + RANDOM.nextInt(900000);

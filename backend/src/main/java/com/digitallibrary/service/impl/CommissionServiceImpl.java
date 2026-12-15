@@ -43,12 +43,13 @@ public class CommissionServiceImpl implements CommissionService {
         }
 
         BigDecimal price = orderItem.getPrice();
-        BigDecimal commissionRate = vendor.getCommissionRate(); // Platform's cut percentage, e.g. 10.00
-        
+        BigDecimal commissionRate = vendor.getCommissionRate(); // platform's cut in percent, e.g. 10.00
         if (commissionRate == null) {
-            commissionRate = new BigDecimal("10.00"); // default fallback
+            commissionRate = new BigDecimal("10.00");
         }
 
+        // Money is BigDecimal (never double) and rounded HALF_UP to 2 decimals:
+        // platform = price * rate / 100, vendor = price - platform (so the two always add up).
         BigDecimal platformCommission = price.multiply(commissionRate)
                 .divide(new BigDecimal("100"), 2, RoundingMode.HALF_UP);
         BigDecimal vendorEarning = price.subtract(platformCommission);
@@ -60,7 +61,7 @@ public class CommissionServiceImpl implements CommissionService {
         Commission commission = new Commission(vendor, orderItem, price, platformCommission, vendorEarning);
         commissionRepository.save(commission);
 
-        log.info("Recorded commission for OrderItem {}: Platform = {}, Vendor = {}", 
-                 orderItem.getId(), platformCommission, vendorEarning);
+        log.info("Recorded commission for OrderItem {}: Platform = {}, Vendor = {}",
+                orderItem.getId(), platformCommission, vendorEarning);
     }
 }

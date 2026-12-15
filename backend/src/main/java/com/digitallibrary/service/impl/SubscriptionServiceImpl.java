@@ -12,15 +12,16 @@ import com.digitallibrary.repository.SubscriptionPlanRepository;
 import com.digitallibrary.repository.UserSubscriptionRepository;
 import com.digitallibrary.service.AwsNotificationService;
 import com.digitallibrary.service.SubscriptionService;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.cache.annotation.CacheEvict;
 import org.springframework.cache.annotation.Cacheable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
-import java.util.stream.Collectors;
 
 @Service
 public class SubscriptionServiceImpl implements SubscriptionService {
@@ -29,6 +30,10 @@ public class SubscriptionServiceImpl implements SubscriptionService {
     private final UserSubscriptionRepository userSubscriptionRepository;
     private final AppUserRepository appUserRepository;
     private final AwsNotificationService awsNotificationService;
+
+    /** Same switch as the MOCK payment gateway: paid plans can be self-granted only in demo mode. */
+    @Value("${app.payment.mock-gateway-enabled:true}")
+    private boolean mockGatewayEnabled;
 
     public SubscriptionServiceImpl(SubscriptionPlanRepository planRepository,
                                    UserSubscriptionRepository userSubscriptionRepository,
@@ -40,14 +45,18 @@ public class SubscriptionServiceImpl implements SubscriptionService {
         this.awsNotificationService = awsNotificationService;
     }
 
+    /** Plans change rarely and are read on every pricing page, so they are cached (TTL 10 min). */
     @Override
     @Cacheable(value = "subscriptionPlans")
     public List<SubscriptionPlanResponse> getActivePlans() {
-        return planRepository.findByActiveTrue().stream()
-                .map(SubscriptionPlanResponse::fromEntity)
-                .collect(Collectors.toList());
+        List<SubscriptionPlanResponse> plans = new ArrayList<>();
+        for (SubscriptionPlan plan : planRepository.findByActiveTrue()) {
+            plans.add(SubscriptionPlanResponse.fromEntity(plan));
+        }
+        return plans;
     }
 
+    /** A new plan must show up immediately, so the cached plan list is evicted. */
     @Override
     @Transactional
     @CacheEvict(value = "subscriptionPlans", allEntries = true)
@@ -64,9 +73,6 @@ public class SubscriptionServiceImpl implements SubscriptionService {
         return SubscriptionPlanResponse.fromEntity(savedPlan);
     }
 
-    @org.springframework.beans.factory.annotation.Value("${app.payment.mock-gateway-enabled:true}")
-    private boolean mockGatewayEnabled;
-
     @Override
     @Transactional
     public UserSubscriptionResponse subscribeUser(String userEmail, Long planId) {
@@ -81,21 +87,24 @@ public class SubscriptionServiceImpl implements SubscriptionService {
             throw new IllegalArgumentException("Paid subscriptions require a configured payment gateway");
         }
 
-        // Disable existing active subscriptions
-        Optional<UserSubscription> existingActive = userSubscriptionRepository.findByUserIdAndStatus(user.getId(), "ACTIVE");
-        existingActive.ifPresent(sub -> {
-            sub.setStatus("CANCELLED");
-            sub.setEndDate(LocalDateTime.now());
-            userSubscriptionRepository.save(sub);
-        });
+        // At most one ACTIVE subscription per user: the old one is cancelled in the same
+        // transaction that creates the new one, so both changes commit or neither does.
+        Optional<UserSubscription> existingActive =
+                userSubscriptionRepository.findByUserIdAndStatus(user.getId(), "ACTIVE");
+        if (existingActive.isPresent()) {
+            UserSubscription oldSubscription = existingActive.get();
+            oldSubscription.setStatus("CANCELLED");
+            oldSubscription.setEndDate(LocalDateTime.now());
+            userSubscriptionRepository.save(oldSubscription);
+        }
 
         LocalDateTime startDate = LocalDateTime.now();
         LocalDateTime endDate = startDate.plusDays(plan.getDurationDays());
 
         UserSubscription subscription = new UserSubscription(user, plan, startDate, endDate);
-        // Normally handled by payment gateway callback (Task 5.2), but we simulate success here
+        // No payment step for subscriptions yet (demo flow): the subscription is active at once.
         subscription.setStatus("ACTIVE");
-        
+
         UserSubscription savedSubscription = userSubscriptionRepository.save(subscription);
 
         // Send Notification
@@ -111,35 +120,36 @@ public class SubscriptionServiceImpl implements SubscriptionService {
         AppUser user = appUserRepository.findByEmail(userEmail)
                 .orElseThrow(() -> new ResourceNotFoundException("User not found"));
 
-        UserSubscription activeSub = userSubscriptionRepository.findByUserIdAndStatus(user.getId(), "ACTIVE")
-                .orElse(null);
-
-        if (activeSub != null) {
-            return UserSubscriptionResponse.fromEntity(activeSub);
+        // Prefer the ACTIVE subscription; otherwise show the most recent one (expired/cancelled).
+        Optional<UserSubscription> activeSubscription =
+                userSubscriptionRepository.findByUserIdAndStatus(user.getId(), "ACTIVE");
+        if (activeSubscription.isPresent()) {
+            return UserSubscriptionResponse.fromEntity(activeSubscription.get());
         }
 
-        List<UserSubscription> allSubs = userSubscriptionRepository.findByUserIdOrderByCreatedAtDesc(user.getId());
-        if (!allSubs.isEmpty()) {
-            return UserSubscriptionResponse.fromEntity(allSubs.get(0));
+        List<UserSubscription> allSubscriptions =
+                userSubscriptionRepository.findByUserIdOrderByCreatedAtDesc(user.getId());
+        if (!allSubscriptions.isEmpty()) {
+            return UserSubscriptionResponse.fromEntity(allSubscriptions.get(0));
         }
-
         return null;
     }
 
+    /** Called nightly by SubscriptionExpiryScheduler: ACTIVE rows past their end date become EXPIRED. */
     @Override
     @Transactional
     public void processExpiredSubscriptions() {
         LocalDateTime now = LocalDateTime.now();
         List<UserSubscription> expiredSubs = userSubscriptionRepository.findExpiredSubscriptions(now);
 
-        for (UserSubscription sub : expiredSubs) {
-            sub.setStatus("EXPIRED");
-            userSubscriptionRepository.save(sub);
+        for (UserSubscription subscription : expiredSubs) {
+            subscription.setStatus("EXPIRED");
+            userSubscriptionRepository.save(subscription);
 
-            // Send notification
             String subject = "Subscription Expired - Digital Library";
-            String body = "Your '" + sub.getPlan().getName() + "' subscription has expired on " + sub.getEndDate().toString() + ". Please renew to continue enjoying premium features.";
-            awsNotificationService.sendEmail(sub.getUser().getEmail(), subject, body);
+            String body = "Your '" + subscription.getPlan().getName() + "' subscription has expired on "
+                    + subscription.getEndDate() + ". Please renew to continue enjoying premium features.";
+            awsNotificationService.sendEmail(subscription.getUser().getEmail(), subject, body);
         }
     }
 }

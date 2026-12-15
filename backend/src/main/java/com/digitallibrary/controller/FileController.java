@@ -10,8 +10,13 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.net.MalformedURLException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 
+/**
+ * Serves files saved by LocalFileStorageService (local/dev storage). Public on purpose:
+ * file names contain a random UUID, and paid content is served via pre-signed S3 URLs.
+ */
 @RestController
 @RequestMapping("/api/files")
 public class FileController {
@@ -27,7 +32,7 @@ public class FileController {
         Path root = localFileStorageService.getStoragePath();
         Path filePath = root.resolve(fileName).normalize();
         // Path-traversal guard: never serve anything outside the storage folder.
-        if (!filePath.startsWith(root) || filePath.equals(root) || !java.nio.file.Files.isRegularFile(filePath)) {
+        if (!filePath.startsWith(root) || filePath.equals(root) || !Files.isRegularFile(filePath)) {
             return ResponseEntity.notFound().build();
         }
         Resource resource = new UrlResource(filePath.toUri());

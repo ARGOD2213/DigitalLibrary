@@ -34,6 +34,10 @@ public class RedisFallbackRateLimiter implements RateLimiter {
 
     private static final Logger log = LoggerFactory.getLogger(RedisFallbackRateLimiter.class);
 
+    /**
+     * INCR and PEXPIRE in one Lua script, so they run atomically inside Redis. With two
+     * separate commands a crash between them could leave a counter that never expires.
+     */
     static final RedisScript<Long> INCR_WITH_TTL = new DefaultRedisScript<>(
             "local c = redis.call('INCR', KEYS[1]) "
                     + "if c == 1 then redis.call('PEXPIRE', KEYS[1], ARGV[1]) end "
@@ -66,27 +70,45 @@ public class RedisFallbackRateLimiter implements RateLimiter {
         return localDecision(key, limitPerMinute);
     }
 
-    private Decision redisDecision(String key, int limit, long now) {
-        long window = now / 60_000L;
-        long windowEndsAt = (window + 1) * 60_000L;
-        String redisKey = "rl:" + key + ":" + window;
-        Long count = redis.execute(INCR_WITH_TTL, List.of(redisKey), String.valueOf(61_000L));
-        if (count == null) {
+    /**
+     * Fixed window: all requests in the same clock minute share one counter key,
+     * e.g. "rl:api:10.0.0.7:29433012". The key expires a little after its minute ends.
+     */
+    private Decision redisDecision(String key, int limit, long nowMillis) {
+        long minuteNumber = nowMillis / 60_000L;
+        long minuteEndsAtMillis = (minuteNumber + 1) * 60_000L;
+        String redisKey = "rl:" + key + ":" + minuteNumber;
+
+        Long requestCount = redis.execute(INCR_WITH_TTL, List.of(redisKey), String.valueOf(61_000L));
+        if (requestCount == null) {
             throw new IllegalStateException("Redis returned no counter");
         }
-        boolean allowed = count <= limit;
-        long retryAfter = Math.max(1, (windowEndsAt - now + 999) / 1000);
-        return new Decision(allowed, Math.max(0, limit - count), allowed ? 0 : retryAfter, "redis");
+
+        boolean allowed = requestCount <= limit;
+        long remaining = Math.max(0, limit - requestCount);
+        long retryAfterSeconds = 0;
+        if (!allowed) {
+            long millisUntilNextMinute = minuteEndsAtMillis - nowMillis;
+            retryAfterSeconds = Math.max(1, (millisUntilNextMinute + 999) / 1000); // round up to whole seconds
+        }
+        return new Decision(allowed, remaining, retryAfterSeconds, "redis");
     }
 
+    /** Fallback: an in-memory token bucket per key (this instance only), same budget per minute. */
     private Decision localDecision(String key, int limit) {
-        Bucket bucket = localBuckets.computeIfAbsent(key + "|" + limit, k -> Bucket.builder()
-                .addLimit(Bandwidth.classic(limit, Refill.greedy(limit, Duration.ofMinutes(1))))
-                .build());
+        Bucket bucket = localBuckets.computeIfAbsent(key + "|" + limit, ignored -> newBucket(limit));
         ConsumptionProbe probe = bucket.tryConsumeAndReturnRemaining(1);
-        long retryAfter = probe.isConsumed() ? 0
-                : Math.max(1, TimeUnit.NANOSECONDS.toSeconds(probe.getNanosToWaitForRefill()));
-        return new Decision(probe.isConsumed(), probe.getRemainingTokens(), retryAfter, "local");
+
+        long retryAfterSeconds = 0;
+        if (!probe.isConsumed()) {
+            retryAfterSeconds = Math.max(1, TimeUnit.NANOSECONDS.toSeconds(probe.getNanosToWaitForRefill()));
+        }
+        return new Decision(probe.isConsumed(), probe.getRemainingTokens(), retryAfterSeconds, "local");
+    }
+
+    private static Bucket newBucket(int limitPerMinute) {
+        Bandwidth perMinute = Bandwidth.classic(limitPerMinute, Refill.greedy(limitPerMinute, Duration.ofMinutes(1)));
+        return Bucket.builder().addLimit(perMinute).build();
     }
 
     /** Visible for tests and metrics: true while Redis is being bypassed. */

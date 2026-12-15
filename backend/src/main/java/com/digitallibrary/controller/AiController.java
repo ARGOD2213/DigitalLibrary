@@ -17,12 +17,9 @@ public class AiController {
 
     private final AiService aiService;
 
-    // @Lazy here (not just on AiServiceImpl) is required: AiController itself is an
-    // eagerly-created singleton (needed for request mapping), so without @Lazy on this
-    // injection point the container would still eagerly resolve the real AiServiceImpl
-    // to satisfy this constructor — which needs a ChatModel bean that doesn't exist when
-    // spring.ai.model.chat=none (the default without a configured key). @Lazy defers that
-    // resolution until the first actual call to /api/admin/ai/ask.
+    // @Lazy: Spring injects a proxy and creates the real AiServiceImpl only on the first
+    // call. Without it the app could not start when no AI key is configured
+    // (spring.ai.model.chat=none means there is no ChatModel bean to build it from).
     public AiController(@Lazy AiService aiService) {
         this.aiService = aiService;
     }

@@ -22,6 +22,7 @@ import java.time.Clock;
 import java.time.LocalDateTime;
 import java.util.Base64;
 import java.util.HexFormat;
+import java.util.Optional;
 import java.util.UUID;
 
 @Service
@@ -63,11 +64,15 @@ public class RefreshTokenServiceImpl implements RefreshTokenService {
         if (rawToken == null || rawToken.isBlank()) {
             throw new AuthenticationException("Invalid refresh token.");
         }
+        // Row lock (SELECT ... FOR UPDATE): two refreshes with the same token run one after
+        // the other, so only the first can rotate it; the second looks like a replay.
         RefreshToken existing = refreshTokenRepository.findByTokenForUpdate(hash(rawToken))
                 .orElseThrow(() -> new AuthenticationException("Invalid refresh token."));
         LocalDateTime now = LocalDateTime.now(clock);
 
         if (existing.isRevoked()) {
+            // A token that was already swapped for a newer one is being used again: someone
+            // copied it. We cannot tell thief from owner, so the whole family is revoked.
             if (existing.getRevokedReason() == RevokedReason.ROTATED) {
                 int revoked = refreshTokenRepository.revokeFamily(
                         existing.getFamilyId(), RevokedReason.REUSE_DETECTED, now);
@@ -95,9 +100,12 @@ public class RefreshTokenServiceImpl implements RefreshTokenService {
         if (rawToken == null || rawToken.isBlank()) {
             return;
         }
-        refreshTokenRepository.findByToken(hash(rawToken)).ifPresent(token ->
-                refreshTokenRepository.revokeFamily(token.getFamilyId(), RevokedReason.LOGOUT,
-                        LocalDateTime.now(clock)));
+        Optional<RefreshToken> token = refreshTokenRepository.findByToken(hash(rawToken));
+        if (token.isPresent()) {
+            // Revoke the whole family, not just this token: it ends the session on this device.
+            refreshTokenRepository.revokeFamily(token.get().getFamilyId(), RevokedReason.LOGOUT,
+                    LocalDateTime.now(clock));
+        }
     }
 
     @Override
@@ -119,6 +127,10 @@ public class RefreshTokenServiceImpl implements RefreshTokenService {
         }
     }
 
+    /**
+     * Creates a random 256-bit token. The client gets the raw value once; the database
+     * stores only its SHA-256 hash, so a leaked table does not contain usable tokens.
+     */
     private IssuedRefreshToken issue(AppUser user, String familyId) {
         byte[] bytes = new byte[32];
         RANDOM.nextBytes(bytes);

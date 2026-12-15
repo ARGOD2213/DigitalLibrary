@@ -111,9 +111,9 @@ public class LibraryEngagementController {
             @RequestParam int lastPage,
             @RequestParam BigDecimal progress,
             Principal principal) {
-        ReadingHistoryResponse rh = engagementService.updateReadingProgress(
+        ReadingHistoryResponse history = engagementService.updateReadingProgress(
                 principal.getName(), bookId, lastPage, progress);
-        return ResponseEntity.ok(ApiResponse.success("Reading progress updated", rh));
+        return ResponseEntity.ok(ApiResponse.success("Reading progress updated", history));
     }
 
     @GetMapping("/users/me/reading-history")

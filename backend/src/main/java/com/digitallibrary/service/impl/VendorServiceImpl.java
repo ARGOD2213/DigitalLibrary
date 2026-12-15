@@ -1,30 +1,32 @@
 package com.digitallibrary.service.impl;
 
+import com.digitallibrary.dto.BookResponse;
+import com.digitallibrary.dto.CommissionResponse;
 import com.digitallibrary.dto.PageResponse;
 import com.digitallibrary.dto.VendorApplicationRequest;
 import com.digitallibrary.dto.VendorResponse;
 import com.digitallibrary.entity.AppUser;
+import com.digitallibrary.entity.Book;
+import com.digitallibrary.entity.Commission;
 import com.digitallibrary.entity.VendorProfile;
+import com.digitallibrary.enums.UserRole;
 import com.digitallibrary.exception.DuplicateResourceException;
 import com.digitallibrary.exception.ResourceNotFoundException;
 import com.digitallibrary.repository.AppUserRepository;
+import com.digitallibrary.repository.BookRepository;
+import com.digitallibrary.repository.CommissionRepository;
 import com.digitallibrary.repository.VendorProfileRepository;
 import com.digitallibrary.service.AwsNotificationService;
 import com.digitallibrary.service.VendorService;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
-
-import com.digitallibrary.dto.BookResponse;
-import com.digitallibrary.dto.CommissionResponse;
-import com.digitallibrary.repository.BookRepository;
-import com.digitallibrary.repository.CommissionRepository;
-import org.springframework.data.domain.Pageable;
 
 @Service
 public class VendorServiceImpl implements VendorService {
@@ -53,6 +55,8 @@ public class VendorServiceImpl implements VendorService {
         AppUser user = appUserRepository.findByEmail(userEmail)
                 .orElseThrow(() -> new ResourceNotFoundException("User not found"));
 
+        // Friendly check first; vendor_profiles.user_id is also UNIQUE in the database,
+        // so a double-submitted application can never create two profiles.
         if (vendorProfileRepository.existsByUserId(user.getId())) {
             throw new DuplicateResourceException("You have already submitted a vendor application");
         }
@@ -73,7 +77,8 @@ public class VendorServiceImpl implements VendorService {
     @Override
     @Transactional(readOnly = true)
     public PageResponse<VendorResponse> getPendingApplications(int page, int size) {
-        Page<VendorProfile> profiles = vendorProfileRepository.findByStatus("PENDING", PageRequest.of(page, size, Sort.by(Sort.Direction.ASC, "createdAt")));
+        Pageable oldestFirst = PageRequest.of(page, size, Sort.by(Sort.Direction.ASC, "createdAt"));
+        Page<VendorProfile> profiles = vendorProfileRepository.findByStatus("PENDING", oldestFirst);
         return PageResponse.fromPage(profiles.map(VendorResponse::fromEntity));
     }
 
@@ -94,9 +99,11 @@ public class VendorServiceImpl implements VendorService {
             profile.setCommissionRate(commissionRate);
         }
 
+        // Approval upgrades the account role. JwtAuthenticationFilter reloads the role from
+        // the database on every request, so the user is a VENDOR from their next call on.
         AppUser user = profile.getUser();
-        if (user.getRole() != com.digitallibrary.enums.UserRole.ROLE_VENDOR) {
-            user.setRole(com.digitallibrary.enums.UserRole.ROLE_VENDOR);
+        if (user.getRole() != UserRole.ROLE_VENDOR) {
+            user.setRole(UserRole.ROLE_VENDOR);
             appUserRepository.save(user);
         }
 
@@ -117,14 +124,19 @@ public class VendorServiceImpl implements VendorService {
                 .orElseThrow(() -> new ResourceNotFoundException("Vendor application not found"));
 
         profile.setStatus("REJECTED");
-        // We could store rejection reason in a new column if needed, or just send it in the email
+        // The reason is not stored (no column for it); it is only sent in the email below.
         VendorProfile savedProfile = vendorProfileRepository.save(profile);
 
         AppUser user = profile.getUser();
         
         // Send Notification
         String subject = "Vendor Application Update - Digital Library";
-        String body = "We regret to inform you that your vendor application for '" + profile.getStoreName() + "' has been rejected. Reason: " + (reason != null ? reason : "Not specified");
+        String reasonText = "Not specified";
+        if (reason != null) {
+            reasonText = reason;
+        }
+        String body = "We regret to inform you that your vendor application for '" + profile.getStoreName()
+                + "' has been rejected. Reason: " + reasonText;
         awsNotificationService.sendEmail(user.getEmail(), subject, body);
 
         return VendorResponse.fromEntity(savedProfile);
@@ -134,7 +146,7 @@ public class VendorServiceImpl implements VendorService {
     @Transactional(readOnly = true)
     public PageResponse<BookResponse> getVendorBooks(String userEmail, int page, int size) {
         Pageable pageable = PageRequest.of(page, size, Sort.by(Sort.Direction.DESC, "createdAt"));
-        Page<com.digitallibrary.entity.Book> books = bookRepository.findByVendorProfileUserEmailAndDeletedAtIsNull(userEmail, pageable);
+        Page<Book> books = bookRepository.findByVendorProfileUserEmailAndDeletedAtIsNull(userEmail, pageable);
         return PageResponse.fromPage(books.map(BookResponse::fromEntity));
     }
 
@@ -142,7 +154,7 @@ public class VendorServiceImpl implements VendorService {
     @Transactional(readOnly = true)
     public PageResponse<CommissionResponse> getVendorCommissions(String userEmail, int page, int size) {
         Pageable pageable = PageRequest.of(page, size, Sort.by(Sort.Direction.DESC, "createdAt"));
-        Page<com.digitallibrary.entity.Commission> commissions = commissionRepository.findByVendorProfileUserEmail(userEmail, pageable);
+        Page<Commission> commissions = commissionRepository.findByVendorProfileUserEmail(userEmail, pageable);
         return PageResponse.fromPage(commissions.map(CommissionResponse::fromEntity));
     }
 }

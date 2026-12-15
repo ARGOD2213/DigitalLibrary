@@ -12,6 +12,11 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
 
+/**
+ * Read-only admin view of the audit trail written by AuditAspect.
+ * There is no business logic here (just paged queries), so the controller talks to the
+ * repository directly instead of going through a pass-through service.
+ */
 @RestController
 @RequestMapping("/api/admin/audit-logs")
 @PreAuthorize("hasRole('ADMIN')")
