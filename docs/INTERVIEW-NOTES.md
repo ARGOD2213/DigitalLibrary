@@ -1,0 +1,220 @@
+# Digital Library - interview notes
+
+Answers to the questions this project usually gets, written from what the code
+actually does. File references are under `backend/src/main/java/com/digitallibrary/`.
+
+## Authentication and sessions
+
+**How does login work?**
+`AuthController.login` authenticates email + password with Spring Security's
+`DaoAuthenticationProvider` (BCrypt). It returns a 15-minute HS256 access JWT
+(`JwtService`) and an opaque refresh token from `RefreshTokenServiceImpl.createRefreshToken`.
+
+**Why is the refresh token opaque and not a JWT?**
+It must be revocable and checked against server state on every use anyway, so a
+random 256-bit value is enough. Only its SHA-256 digest is stored
+(`refresh_tokens.token`), so a database leak does not expose live sessions. A
+fast hash is fine here because the input has 256 bits of entropy (no dictionary
+attack possible, unlike passwords).
+
+**Walk me through rotation and reuse detection.**
+Every login starts a *family* (`family_id`). `/api/auth/refresh`:
+1. `findByTokenForUpdate` loads the row with `SELECT ... FOR UPDATE`.
+2. If it is already revoked with reason `ROTATED`, someone is replaying an old
+   token: every token in the family is revoked (`REUSE_DETECTED`) and the call
+   returns 401. The legitimate client's newest token dies too, forcing a fresh login.
+3. If revoked for another reason (logout), or expired: 401.
+4. Otherwise a new token is issued in the same family and the old one is marked
+   `ROTATED` with `replaced_by_token` pointing at the new hash.
+
+**There was a bug here. What was it?**
+The original code revoked the user's tokens and then threw an exception inside the
+same `@Transactional` method. Runtime exceptions roll the transaction back, so the
+revocation never committed: replay was "detected" but nothing was revoked. The fix
+is `@Transactional(noRollbackFor = AuthenticationException.class)`.
+`RefreshTokenRotationIntegrationTest.replayingRotatedToken_revokesWholeFamily...`
+fails if that attribute is removed. The same bug existed in `OtpServiceImpl.verifyOtp`
+(the failed-attempt counter was rolled back, allowing unlimited OTP guesses) and is
+fixed the same way.
+
+**What happens if two tabs refresh at the same time with the same token?**
+The row lock serialises them. The first rotates; the second then sees a `ROTATED`
+token and is treated as a replay, so the family is revoked
+(`concurrentRefreshWithSameToken_onlyOneWins`). This is a deliberate strict choice;
+a production variant could allow a few seconds of grace by returning the already
+issued successor instead.
+
+**Why revoke the family and not all of the user's tokens?**
+A replay proves one session's token leaked, not the user's password. Other devices
+keep working (`reuseInOneFamily_doesNotLogOutOtherDevices`). `/api/auth/logout-all`
+exists for "I lost my phone" or a password change.
+
+**Logout - what about the access token?**
+It stays valid until it expires (max 15 minutes); that is the stateless JWT
+trade-off. Options if that is not acceptable: a Redis deny-list keyed by `jti` with
+TTL = remaining lifetime, or a per-user token version checked in the filter. Note
+that disabling an account *does* take effect immediately because the filter loads
+the user on each request and checks `isEnabled()`.
+
+**Where do roles come from?**
+Not from the token. `JwtAuthenticationFilter` loads the user by email on each
+request, so demotion or approval as a vendor applies to the next request with the
+same token (`roleIsReadFromDatabase_soDemotionTakesEffectImmediately`,
+`VendorOnboardingIntegrationTest`). Cost: one indexed lookup per request; it could
+be cached briefly if it ever showed up in profiles.
+
+## Authorization
+
+**401 vs 403?**
+401: the server does not know who you are (missing, malformed, expired, forged
+token, disabled account) - produced by the `AuthenticationEntryPoint`. 403: you are
+known but not allowed - produced by the `AccessDeniedHandler` or `ForbiddenException`.
+`@PreAuthorize` failures are re-thrown from `GlobalExceptionHandler` so Spring
+Security's `ExceptionTranslationFilter` can choose 401 for anonymous and 403 for
+authenticated callers. Before this, the catch-all handler turned them into 500.
+
+**How do you stop vendor A editing vendor B's book?**
+URL rules only say "vendors may PUT books". `BookServiceImpl.assertCanModify`
+adds object-level authorization: admins may change anything, others only books
+where `uploaded_by_user_id` or the linked vendor profile is theirs. Otherwise 403,
+which the audit aspect records as a FAILURE with the actor and book id.
+
+**Can anyone see unpublished drafts?**
+`GET /api/books/{id}` is public, but drafts return 404 unless the caller is an admin
+or the owner (404 instead of 403 so the existence of a draft is not revealed).
+
+**Can a reader download a paid book without buying it?**
+No. `getPresignedAccessUrl` issues a 60-minute S3 pre-signed URL only for free
+books, admins, the owner, buyers with a `PAID` order containing the book, or users
+with an `ACTIVE` subscription whose end date has not passed. (Previously any
+signed-in user got a 48-hour URL for anything.)
+
+## Payments
+
+**How is the webhook authenticated?**
+It is `permitAll` (gateways cannot send a JWT) and trusted only through an
+HMAC-SHA256 of the raw body with a per-gateway secret. No secret configured = reject
+(fail closed). Comparison is constant time (`MessageDigest.isEqual`). The optional
+`t=<epoch>,v1=<hex>` form signs `"<t>.<body>"` and rejects timestamps older than 5
+minutes, which bounds replay of captured requests.
+
+**The same webhook arrives twice. Why is the order not credited twice?**
+`PaymentRepository.findByTransactionIdForUpdate` locks the payment row. Inside the
+lock, `SUCCESS` is a terminal state: a repeated SUCCESS or a late FAILED returns
+200 without side effects. Concurrent duplicates wait on the lock and then see
+SUCCESS (`concurrentDuplicateDeliveries_creditTheOrderOnce` fires six at once).
+Returning 200 for duplicates matters: a 4xx/5xx would make the gateway keep retrying.
+
+**Why a lock and not a unique "processed events" table?**
+Both work. The lock reuses the payment row as the idempotency record and needs no
+extra table; an event table keyed by the gateway's event id is the better choice
+when one payment can legitimately receive several different events (refunds,
+disputes). The current model has only SUCCESS/FAILED.
+
+**Why `UPDATE books SET total_sales = total_sales + 1`?**
+Read-modify-write through JPA (`book.setTotalSales(book.getTotalSales() + 1)`)
+loses updates when two transactions read the same value. The single UPDATE is
+atomic in PostgreSQL. Same for `view_count`.
+
+**What is the MOCK gateway?**
+A demo path: checkout completes instantly and paid subscription plans activate
+without payment. `PAYMENT_MOCK_ENABLED=false` switches both off. Stripe/Razorpay
+checkout session creation is not implemented; their webhooks are verified if a
+secret is configured.
+
+**Transactions in checkout?**
+`initiateCheckout` is one transaction: order, items, commissions, payment. Items are
+flushed (cascade from the managed order) before commissions reference them - the
+earlier order of operations threw `TransientPropertyValueException` (500) for any
+book that had a vendor profile. Emails are sent from inside the transaction in mock
+mode; with real SES this should move to an after-commit event so a rollback cannot
+send a receipt.
+
+## Caching
+
+**What is cached and how is it invalidated?**
+Public catalog pages (`bookCatalog`, key = page:size:sort:direction, TTL 5 min) and
+subscription plans (TTL 10 min), in Redis with JDK serialization. Every book write
+in `BookServiceImpl` has `@CacheEvict(allEntries = true)`, so any change is visible
+on the next read. Coarse but always correct; per-key eviction is hard for paged,
+sorted lists. View counts in cached pages can be up to one TTL stale.
+
+**What if Redis goes down?**
+`CacheConfig.LoggingCacheErrorHandler` logs and swallows cache errors, so
+`@Cacheable` methods just hit PostgreSQL. Redis timeouts are 500 ms so requests do
+not hang. A failed eviction is logged at ERROR because the entry may then be stale
+until its TTL. `RedisOutageIntegrationTest` boots the whole app against a closed
+Redis port and checks catalog, login and health.
+
+**Cache stampede?**
+Not handled: when a hot key expires, concurrent misses all query PostgreSQL. For
+this catalog the query is cheap; `@Cacheable(sync = true)` would collapse misses
+per instance if needed.
+
+## Rate limiting
+
+**How does it work across several instances?**
+`RedisFallbackRateLimiter` runs one Lua script per request: `INCR rl:<key>:<minute>`
+and `PEXPIRE` on first use. Atomic, one round trip, shared by all replicas
+(`redisCounter_isSharedAcrossLimiterInstances`). Login/register/OTP have a separate,
+stricter budget. Responses carry `Retry-After` and `X-RateLimit-*`.
+
+**Fixed window weakness?**
+A client can send `limit` requests at 00:59 and `limit` at 01:00. Acceptable for
+abuse protection; a sliding-window log or token bucket in Redis would smooth it at
+higher cost.
+
+**Redis outage - fail open or closed?**
+Neither fully. Failing closed would turn a cache outage into an API outage; failing
+open would remove brute-force protection. The limiter falls back to per-instance
+Bucket4j buckets with the same budget (effective limit becomes N x limit for N
+instances) and skips Redis for 30 s so each request does not pay a timeout.
+
+**How do you get the client IP behind nginx?**
+`ClientIpResolver`: `X-Forwarded-For` is honoured only when the direct peer is a
+private/loopback address (our nginx). Then the right-most entry is used - the one
+nginx appended - because left-most entries are whatever the client sent. A request
+hitting port 8000 directly from the internet is keyed by its socket address, so a
+forged header cannot rotate its rate-limit key.
+
+## Audit logging
+
+**How does `@Audited` work?**
+`AuditAspect` has `@AfterReturning` and `@AfterThrowing` advice on methods annotated
+with `@Audited`. It records action, entity, the first `@PathVariable` as entity id,
+user (or the email claimed in a login/register body), client IP, status and the
+error for failures. It is applied to controller methods, i.e. outside the service
+transaction: a failed audit insert can never roll back the business change, and a
+failed business call is still recorded. Audit write errors are logged, not thrown.
+
+**Limitation?**
+Proxy-based AOP: self-invocation inside the same bean is not intercepted, and only
+Spring beans are advised. The audit insert is synchronous; at high volume it could
+go to a queue.
+
+## Database and migrations
+
+- Flyway owns the schema (`V1__init_schema.sql`, `V2__refresh_token_families.sql`);
+  Hibernate runs with `ddl-auto=validate`. Tests run the real migrations on
+  PostgreSQL 16, so entity/migration drift fails the build.
+- V2 deletes existing refresh tokens because they were stored in plaintext without a
+  family; users simply log in again.
+- Soft delete for books (`deleted_at`); catalog queries filter it.
+
+## Testing approach
+
+- Integration tests use Testcontainers PostgreSQL + Redis (not H2) because the
+  behaviour under test depends on the real engines: `FOR UPDATE` locking, Lua
+  scripts, TTLs, Flyway SQL.
+- Concurrency is tested directly with thread pools against the service layer.
+- Several tests were written to fail against the old behaviour (reuse rollback, OTP
+  counter, vendor checkout 500, paid-content URL).
+
+## Known gaps (honest answers)
+
+- No real Stripe/Razorpay checkout-session creation; MOCK gateway is the demo path.
+- Access tokens are not individually revocable before expiry.
+- Notification emails are sent inside transactions (fine for the mock, should be
+  after-commit with SES).
+- Open-in-view is left at Spring's default (enabled) to keep existing lazy-loading
+  endpoints working.
