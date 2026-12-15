@@ -7,15 +7,25 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * Redis deny-list of access tokens that were logged out before they expired.
  *
- * <p>An access JWT is stateless: once signed it is valid until "exp". To revoke one early,
- * logout stores its id (jti claim) here as key {@code jwt:denylist:<jti>} with a TTL equal
- * to the token's remaining lifetime. After that the token would be expired anyway, so Redis
- * cleans the key up by itself and the list never grows without bound.
- * {@link JwtAuthenticationFilter} checks this list on every authenticated request.
+ * <p>An access JWT is stateless: once signed it is valid until "exp". Two Redis keys let us
+ * revoke tokens early; {@link JwtAuthenticationFilter} checks both on every authenticated
+ * request (one MGET round trip):
+ * <ul>
+ *   <li>{@code jwt:denylist:<jti>} - written by logout: this one token is dead.
+ *       TTL = the token's remaining lifetime.</li>
+ *   <li>{@code jwt:revoked-before:<email>} = epoch second - written by logout-all: every token
+ *       of this user issued before that second is dead (other devices too).
+ *       TTL = the full access-token lifetime, because after that every older token has
+ *       expired anyway.</li>
+ * </ul>
+ * Because of the TTLs Redis cleans the keys up by itself and the list never grows without bound.
  *
  * <p><b>Redis down - fail open by default.</b> If Redis cannot be reached, {@link #isDenied}
  * answers "not denied" and logs a warning. Why: access tokens live only 15 minutes, logout
@@ -33,7 +43,8 @@ import java.time.Duration;
 public class AccessTokenDenylist {
 
     private static final Logger log = LoggerFactory.getLogger(AccessTokenDenylist.class);
-    private static final String KEY_PREFIX = "jwt:denylist:";
+    private static final String TOKEN_KEY_PREFIX = "jwt:denylist:";
+    private static final String USER_CUTOFF_KEY_PREFIX = "jwt:revoked-before:";
     static final long REDIS_BACKOFF_MILLIS = 30_000L;
 
     private final StringRedisTemplate redisTemplate;
@@ -47,30 +58,43 @@ public class AccessTokenDenylist {
         this.failClosed = failClosed;
     }
 
-    /** Revokes the token with this id for the rest of its lifetime. */
+    /** Logout: revokes the token with this id for the rest of its lifetime. */
     public void deny(String tokenId, Duration remainingLifetime) {
         if (tokenId == null || remainingLifetime.isZero() || remainingLifetime.isNegative()) {
             return;   // no id (old token) or already expired: nothing to revoke
         }
-        try {
-            redisTemplate.opsForValue().set(KEY_PREFIX + tokenId, "1", remainingLifetime);
-        } catch (RuntimeException e) {
-            // Logout still succeeds: the refresh token is revoked in PostgreSQL, and this
-            // access token dies on its own within its (short) remaining lifetime.
-            log.error("Could not deny-list access token {} (Redis unavailable): {}", tokenId, e.getMessage());
-        }
+        writeKey(TOKEN_KEY_PREFIX + tokenId, "1", remainingLifetime);
+    }
+
+    /**
+     * Logout-all: revokes every token of this user issued before {@code cutoff}.
+     * JWT "iat" has whole-second precision, so a token issued in the same second as the
+     * cutoff is NOT revoked by this key; the caller's own token is revoked by its jti.
+     */
+    public void denyAllIssuedBefore(String email, Instant cutoff, Duration accessTokenLifetime) {
+        writeKey(USER_CUTOFF_KEY_PREFIX + email, String.valueOf(cutoff.getEpochSecond()), accessTokenLifetime);
     }
 
     /** True if the token was logged out. See the class comment for the Redis-down behaviour. */
-    public boolean isDenied(String tokenId) {
-        if (tokenId == null) {
-            return false;
-        }
+    public boolean isDenied(String tokenId, String email, Instant issuedAt) {
         if (System.currentTimeMillis() < redisRetryAt) {
             return answerWhileRedisIsDown();
         }
+        List<String> keys = new ArrayList<>();
+        keys.add(TOKEN_KEY_PREFIX + tokenId);
+        keys.add(USER_CUTOFF_KEY_PREFIX + email);
         try {
-            return Boolean.TRUE.equals(redisTemplate.hasKey(KEY_PREFIX + tokenId));
+            List<String> values = redisTemplate.opsForValue().multiGet(keys);
+            if (values == null) {
+                return false;
+            }
+            boolean tokenLoggedOut = tokenId != null && values.get(0) != null;
+            boolean issuedBeforeLogoutAll = false;
+            String cutoffSecond = values.get(1);
+            if (cutoffSecond != null && issuedAt != null) {
+                issuedBeforeLogoutAll = issuedAt.getEpochSecond() < Long.parseLong(cutoffSecond);
+            }
+            return tokenLoggedOut || issuedBeforeLogoutAll;
         } catch (RuntimeException e) {
             redisRetryAt = System.currentTimeMillis() + REDIS_BACKOFF_MILLIS;
             log.warn("Redis unavailable ({}); deny-list check is {} for the next {} ms",
@@ -82,5 +106,15 @@ public class AccessTokenDenylist {
     /** fail-closed: treat every token as denied (401). fail-open: treat none as denied. */
     private boolean answerWhileRedisIsDown() {
         return failClosed;
+    }
+
+    private void writeKey(String key, String value, Duration ttl) {
+        try {
+            redisTemplate.opsForValue().set(key, value, ttl);
+        } catch (RuntimeException e) {
+            // Logout still succeeds: the refresh tokens are revoked in PostgreSQL, and the
+            // access tokens die on their own within their (short) remaining lifetime.
+            log.error("Could not write deny-list key {} (Redis unavailable): {}", key, e.getMessage());
+        }
     }
 }

@@ -29,8 +29,8 @@ public interface AuthService {
     void logout(String refreshToken, String accessToken);
 
     /**
-     * Ends every session of the user (all refresh tokens) and deny-lists the access token
-     * used for this call; returns how many refresh tokens were revoked.
+     * Ends every session of the user: revokes all refresh tokens and deny-lists every access
+     * token issued so far (other devices included); returns how many refresh tokens were revoked.
      */
     int logoutAll(String userEmail, String accessToken);
 }

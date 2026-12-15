@@ -86,9 +86,11 @@ The risk accepted: a token logged out during the outage works until it expires.
 (`AccessTokenDenylistTest` covers both).
 
 **Does logout-all kill the other devices' access tokens too?**
-No. We only know the `jti` of the token used for the call. The other devices cannot
-refresh any more, so their access tokens die within 15 minutes. A per-user
-"tokens issued before X are invalid" timestamp would close that gap; not built.
+Yes. We only know the `jti` of the caller's token, so logout-all also writes
+`jwt:revoked-before:<email>` = now (epoch second) with TTL = the access-token
+lifetime. The filter rejects any token of that user whose `iat` is earlier. A fresh
+login afterwards has a later `iat` and works. Both keys are read in one `MGET`.
+Precision is one second because JWT `iat` is in seconds.
 
 **Where do roles come from?**
 Not from the token. `JwtAuthenticationFilter` loads the user by email on each
@@ -363,8 +365,8 @@ go to a queue.
 
 - No real Stripe/Razorpay checkout-session creation; MOCK gateway is the demo path.
 - Checkout without an Idempotency-Key is protected only by the 60-second same-cart window; no `@Version` optimistic locking anywhere.
-- Logout-all deny-lists only the caller's access token; other devices' access tokens
-  live until expiry (max 15 min). The deny-list is skipped while Redis is down (fail-open).
+- Access-token revocation depends on Redis: while Redis is down the deny-list is skipped
+  (fail-open by default); the logout-all cutoff has one-second precision.
 - Emails are sent after commit but with no retry: an SES failure after commit loses
   that email (no outbox table).
 - Open-in-view is left at Spring's default (enabled) to keep existing lazy-loading

@@ -26,6 +26,8 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Instant;
+
 @Service
 public class AuthServiceImpl implements AuthService {
 
@@ -140,7 +142,10 @@ public class AuthServiceImpl implements AuthService {
         AppUser user = appUserRepository.findByEmail(userEmail)
                 .orElseThrow(() -> new AuthenticationException("Unknown user"));
         int revoked = refreshTokenService.revokeUserTokens(user.getId());
+        // Kill the access tokens too: the caller's by its jti, every other device's by
+        // "issued before now" (they are still valid for up to 15 minutes otherwise).
         denyAccessToken(accessToken);
+        accessTokenDenylist.denyAllIssuedBefore(user.getEmail(), Instant.now(), jwtService.accessTokenLifetime());
         return revoked;
     }
 

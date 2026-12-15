@@ -10,6 +10,7 @@ import org.springframework.stereotype.Service;
 import javax.crypto.SecretKey;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Date;
 import java.util.UUID;
 
@@ -44,6 +45,20 @@ public class JwtService {
     /** The token's jti claim, or null for a token issued before ids were added. */
     public String extractTokenId(String token) {
         return extractClaims(token).getId();
+    }
+
+    /** When the token was issued ("iat", whole seconds). */
+    public Instant extractIssuedAt(String token) {
+        Date issuedAt = extractClaims(token).getIssuedAt();
+        if (issuedAt == null) {
+            return null;
+        }
+        return issuedAt.toInstant();
+    }
+
+    /** The configured lifetime of every new access token (15 minutes by default). */
+    public Duration accessTokenLifetime() {
+        return Duration.ofMillis(jwtExpirationMs);
     }
 
     /** Time left until the token expires (zero if it already has). Used as the deny-list TTL. */

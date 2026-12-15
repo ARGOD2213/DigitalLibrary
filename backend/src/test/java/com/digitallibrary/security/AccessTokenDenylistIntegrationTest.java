@@ -71,14 +71,25 @@ class AccessTokenDenylistIntegrationTest extends BaseIntegrationTest {
     }
 
     @Test
-    void logoutAll_revokesTheCallersAccessToken() throws Exception {
+    void logoutAll_revokesTheAccessTokensOfEveryDevice_butANewLoginWorks() throws Exception {
         createUser("deny-all@example.com", "ROLE_USER");
-        Tokens tokens = login("deny-all@example.com");
+        Tokens phone = login("deny-all@example.com");
+        Tokens laptop = login("deny-all@example.com");
+        // JWT "iat" has whole-second precision: make sure the logout-all below happens in a
+        // later second than the phone's login, as it would in real life.
+        Thread.sleep(1100);
 
-        mockMvc.perform(post("/api/auth/logout-all").header("Authorization", "Bearer " + tokens.access()))
+        mockMvc.perform(post("/api/auth/logout-all").header("Authorization", "Bearer " + laptop.access()))
                 .andExpect(status().isOk());
 
-        callProtected(tokens.access()).andExpect(status().isUnauthorized());
+        callProtected(laptop.access()).andExpect(status().isUnauthorized());   // caller: by its jti
+        callProtected(phone.access()).andExpect(status().isUnauthorized());    // other device: issued before
+
+        Tokens afterwards = login("deny-all@example.com");
+        callProtected(afterwards.access()).andExpect(status().isOk());
+
+        Long cutoffTtl = redisTemplate.getExpire("jwt:revoked-before:deny-all@example.com");
+        assertThat(cutoffTtl).isPositive().isLessThanOrEqualTo(3600L);
     }
 
     @Test

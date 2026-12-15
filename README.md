@@ -34,7 +34,7 @@ Short interview Q&A: [docs/INTERVIEW-NOTES.md](docs/INTERVIEW-NOTES.md).
 | AI | Spring AI + Google Gemini (admin only) | `POST /api/admin/ai/ask` |
 | Cloud | AWS S3 (pre-signed URLs), SES (email), SNS (SMS), all mockable | files and notifications |
 | Frontend | React 18, React Router 7, axios 1.22, MUI, nginx | single-page app (see 6.7) |
-| Tests | JUnit 5, MockMvc, Testcontainers (real PostgreSQL + Redis), AssertJ, JaCoCo; Jest (from react-scripts) | 130 backend tests, 7 frontend tests |
+| Tests | JUnit 5, MockMvc, Testcontainers (real PostgreSQL + Redis), AssertJ, JaCoCo; Jest (from react-scripts) | 132 backend tests, 7 frontend tests |
 | Delivery | Docker, docker compose, GitHub Actions | build, test, images |
 
 ---
@@ -282,9 +282,12 @@ token on a protected endpoint gives `401`, and a valid token with the wrong role
 #### `POST /api/auth/logout-all`
 - **Who:** Signed in (`@PreAuthorize("isAuthenticated()")`). Audited as `USER_LOGOUT_ALL`.
 - **Response `200`:** `"N session token(s) revoked"`.
-- **Flow:** `AuthController.logoutAll()` -> `AuthServiceImpl.logoutAll(email, accessToken)` -> `RefreshTokenServiceImpl.revokeUserTokens()` -> `RefreshTokenRepository.revokeAllByUserId()` (one bulk UPDATE) -> `AccessTokenDenylist.deny()` for the access token used for this call (`logoutAll_revokesTheCallersAccessToken`)
-- **Use case:** lost phone or password change: every device must log in again.
-- **Limit:** only the caller's own access token is deny-listed (its `jti` is the only one we know). Access tokens already held by other devices cannot be refreshed any more, but each works until it expires (at most 15 minutes).
+- **Flow:** `AuthController.logoutAll()` -> `AuthServiceImpl.logoutAll(email, accessToken)` -> `RefreshTokenServiceImpl.revokeUserTokens()` -> `RefreshTokenRepository.revokeAllByUserId()` (one bulk UPDATE) -> `AccessTokenDenylist.deny()` for the caller's access token -> `AccessTokenDenylist.denyAllIssuedBefore()` -> Redis key `jwt:revoked-before:<email>` = the current epoch second, TTL = the access-token lifetime
+  1. Every refresh token of the user is revoked (no device can renew its session).
+  2. The caller's access token is deny-listed by its `jti`.
+  3. Every other device's access token is killed too: `JwtAuthenticationFilter` rejects any token of this user whose `iat` is before the stored second. A new login afterwards works (`logoutAll_revokesTheAccessTokensOfEveryDevice_butANewLoginWorks`). The key's TTL is the full token lifetime because after that every older token has expired anyway.
+- **Use case:** lost phone or password change: every device must log in again, at once.
+- **Precision:** JWT `iat` is in whole seconds, so a token issued in the very same second as the logout-all (before it) is not caught by the cutoff.
 
 ### 5.2 Catalog: `BookController` -> `BookServiceImpl`
 
@@ -585,7 +588,7 @@ token on a protected endpoint gives `401`, and a valid token with the wrong role
 
 - **401 vs 403:** 401 = we do not know who you are (no, invalid, expired or forged token; disabled or deleted account), written by the authentication entry point. 403 = we know you, but you may not do this, written by the access-denied handler or thrown as `ForbiddenException`. `GlobalExceptionHandler` re-throws `AccessDeniedException` from `@PreAuthorize` so Spring Security can choose 401 for anonymous and 403 for signed-in callers.
 - **Tokens:** access JWT 15 minutes (HS256, subject = email, no role inside). Refresh token = random 256 bits, stored as SHA-256, rotated on every use, family revoked on reuse. Expired refresh tokens are purged nightly (`RefreshTokenServiceImpl.purgeExpired`, 03:30).
-- **Access-token deny-list (early revocation):** every access token has a random `jti`. Logout and logout-all store it in Redis (`AccessTokenDenylist`, key `jwt:denylist:<jti>`, TTL = remaining lifetime) and `JwtAuthenticationFilter` rejects a deny-listed token, so a logged-out token gets `401` at once instead of living up to 15 minutes. **Redis down = fail open (default):** `isDenied()` answers "not denied" and logs a WARN, so signed-in users keep working during a Redis outage (`RedisOutageIntegrationTest.signedInCallsStillWork_whenRedisIsDown`). Why: the token lives only 15 minutes, its refresh token is already revoked in PostgreSQL, and the rest of the app (cache, rate limiter) is also built to survive Redis outages; failing closed would log every user out whenever Redis blips. The cost: a token logged out during an outage works until it expires. Set `APP_JWT_DENYLIST_FAIL_CLOSED=true` to reject every bearer token while Redis is unreachable instead (`AccessTokenDenylistTest`). After a Redis error the deny-list does not ask Redis again for 30 seconds (like the rate limiter), so an outage does not add a Redis timeout to every request (`afterARedisFailure_redisIsNotAskedAgainForAWhile`).
+- **Access-token deny-list (early revocation):** every access token has a random `jti`. Logout stores it in Redis (`AccessTokenDenylist`, key `jwt:denylist:<jti>`, TTL = remaining lifetime); logout-all also stores `jwt:revoked-before:<email>` (epoch second, TTL = token lifetime). `JwtAuthenticationFilter` reads both keys in one `MGET` per request and rejects a deny-listed token, so a logged-out token gets `401` at once instead of living up to 15 minutes. **Redis down = fail open (default):** `isDenied()` answers "not denied" and logs a WARN, so signed-in users keep working during a Redis outage (`RedisOutageIntegrationTest.signedInCallsStillWork_whenRedisIsDown`). Why: the token lives only 15 minutes, its refresh token is already revoked in PostgreSQL, and the rest of the app (cache, rate limiter) is also built to survive Redis outages; failing closed would log every user out whenever Redis blips. The cost: a token logged out during an outage works until it expires. Set `APP_JWT_DENYLIST_FAIL_CLOSED=true` to reject every bearer token while Redis is unreachable instead (`AccessTokenDenylistTest`). After a Redis error the deny-list does not ask Redis again for 30 seconds (like the rate limiter), so an outage does not add a Redis timeout to every request (`afterARedisFailure_redisIsNotAskedAgainForAWhile`).
 - **Passwords:** BCrypt. **CORS:** explicit origin allow-list (`APP_CORS_ALLOWED_ORIGINS`) with credentials, no wildcard. **CSRF:** disabled because the API is stateless and no cookie carries authentication.
 
 ### 6.2 Error handling
@@ -717,7 +720,7 @@ These are local demo accounts only. Set `SEED_DEMO_DATA=false` anywhere real use
 cd backend
 mvn -B verify      # needs Docker: Testcontainers starts PostgreSQL 16 and Redis 7
 ```
-130 tests. Integration tests extend `BaseIntegrationTest`: one PostgreSQL and one Redis container per
+132 tests. Integration tests extend `BaseIntegrationTest`: one PostgreSQL and one Redis container per
 run, schema built by the real Flyway migrations and validated by Hibernate, and every test starts from
 truncated tables and an empty Redis. Real engines are used (not H2) because the behaviour under test
 depends on them: `FOR UPDATE`, unique and partial indexes, Lua scripts, TTLs. Coverage report:
@@ -726,8 +729,8 @@ depends on them: `FOR UPDATE`, unique and partial indexes, Lua scripts, TTLs. Co
 | Test class | What it proves |
 |---|---|
 | `auth/RefreshTokenRotationIntegrationTest` | rotation, reuse revokes the family, concurrent refresh, logout / logout-all, hashed storage |
-| `security/AccessTokenDenylistIntegrationTest` | tokens carry a unique `jti`; after logout / logout-all the same access token gets `401` while other devices still work; Redis key TTL = remaining lifetime; forged token on logout stores nothing |
-| `security/AccessTokenDenylistTest` | Redis down: fail-open accepts, fail-closed rejects, Redis skipped for 30 s after a failure, logout does not throw; TTL and skipped (expired / id-less) tokens |
+| `security/AccessTokenDenylistIntegrationTest` | tokens carry a unique `jti`; after logout the same access token gets `401` while other devices still work; after logout-all every device's token gets `401` and a new login works; Redis key TTLs; forged token on logout stores nothing |
+| `security/AccessTokenDenylistTest` | jti deny-list and logout-all cutoff rules (before / same second / after); Redis down: fail-open accepts, fail-closed rejects, Redis skipped for 30 s after a failure, logout does not throw; TTL and skipped (expired / id-less) tokens |
 | `security/JwtAuthenticationIntegrationTest` | expired / forged / malformed / disabled-account JWT = 401; role read from the DB |
 | `security/AuthSecurityIntegrationTest`, `ai/AiControllerTest` | login 200 / 401; admin routes 401 vs 403 vs 200 |
 | `catalog/BookOwnershipIntegrationTest` | vendors edit only their own books, forbidden attempts audited, only admins delete, drafts hidden |
@@ -784,9 +787,9 @@ tools (`devDependencies`); nginx serves the compiled files.
   really wants to buy the same cart twice within a minute gets the first payment back. A retry with a
   used key is not compared with the first request's body.
 - **No optimistic locking (`@Version`).** Concurrent edits of the same book: last write wins.
-- **Access-token revocation is per token.** Logout / logout-all deny-list only the token sent with
-  the call; other devices' access tokens live until expiry (max 15 minutes) after logout-all. While
-  Redis is down the deny-list is not checked (fail-open, configurable); it retries Redis every 30 seconds.
+- **Access-token revocation needs Redis.** While Redis is down the deny-list is not checked (fail-open,
+  configurable); it retries Redis every 30 seconds. The logout-all cutoff has one-second precision
+  (JWT `iat`). Each authenticated request costs one extra Redis `MGET`.
 - **Emails are sent after commit, but only once and in the request thread.** If SES fails after the
   commit, the email is lost (it is logged, not retried); a transactional outbox table would be needed
   for guaranteed delivery. The send also adds SES latency to the response. SMS OTPs are not deferred.

@@ -43,7 +43,8 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
 
             // A logged-out token is treated like an invalid one: the request continues
             // anonymous and protected endpoints answer 401.
-            if (accessTokenDenylist.isDenied(jwtService.extractTokenId(token))) {
+            if (accessTokenDenylist.isDenied(jwtService.extractTokenId(token), email,
+                    jwtService.extractIssuedAt(token))) {
                 logger.debug("Rejected JWT: token was logged out");
                 filterChain.doFilter(request, response);
                 return;
