@@ -679,7 +679,7 @@ depends on them: `FOR UPDATE`, unique and partial indexes, Lua scripts, TTLs. Co
 | `engagement/EngagementIntegrationTest` | reviews and favourites basic flow |
 
 CI (`.github/workflows/ci-cd.yml`) runs `mvn -B verify` (no secrets needed), the frontend build and the
-traffic-bot tests on pushes to `main` / `develop` and on pull requests to `main`. Image build and EC2 deploy run only when started by
+traffic-bot tests on pushes to `main`, `develop` and `upgrade/**` branches and on pull requests to `main`. Image build and EC2 deploy run only when started by
 hand on `main`.
 
 ---

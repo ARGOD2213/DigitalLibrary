@@ -2,7 +2,7 @@ name: Digital Library CI/CD Pipeline
 
 on:
   push:
-    branches: [ main, develop ]
+    branches: [ main, develop, "upgrade/**" ]
   pull_request:
     branches: [ main ]
   # Production images and the EC2 deploy are promoted manually:
