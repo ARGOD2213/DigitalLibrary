@@ -46,8 +46,9 @@ public class BookController {
     }
 
     @GetMapping("/{id}")
-    public ResponseEntity<ApiResponse<BookResponse>> getBookById(@PathVariable Long id) {
-        return ResponseEntity.ok(ApiResponse.success("Book loaded successfully", bookService.getBookById(id)));
+    public ResponseEntity<ApiResponse<BookResponse>> getBookById(@PathVariable Long id, Principal principal) {
+        String viewer = principal != null ? principal.getName() : null;
+        return ResponseEntity.ok(ApiResponse.success("Book loaded successfully", bookService.getBookById(id, viewer)));
     }
 
     @GetMapping("/{id}/access-url")

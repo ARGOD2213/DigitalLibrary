@@ -112,8 +112,12 @@ public class BookServiceImpl implements BookService {
 
     @Override
     @Transactional
-    public BookResponse getBookById(Long id) {
+    public BookResponse getBookById(Long id, String viewerEmail) {
         Book book = findBookOrThrow(id);
+        if (!book.isPublished() && !canSeeDraft(book, viewerEmail)) {
+            // 404 rather than 403: do not reveal that an unpublished title exists.
+            throw new ResourceNotFoundException("Book not found with id: " + id);
+        }
         bookRepository.incrementViewCount(id);
         BookResponse response = BookResponse.fromEntity(book);
         response.setViewCount(book.getViewCount() + 1);
@@ -254,6 +258,17 @@ public class BookServiceImpl implements BookService {
                 || userSubscriptionRepository.findByUserIdAndStatus(actor.getId(), "ACTIVE")
                         .filter(sub -> sub.getEndDate() != null && sub.getEndDate().isAfter(LocalDateTime.now()))
                         .isPresent();
+    }
+
+    private boolean canSeeDraft(Book book, String viewerEmail) {
+        if (viewerEmail == null) {
+            return false;
+        }
+        return appUserRepository.findByEmail(viewerEmail)
+                .map(u -> u.getRole() == UserRole.ROLE_ADMIN || u.getId().equals(book.getUploadedByUserId())
+                        || (book.getVendorProfile() != null && book.getVendorProfile().getUser() != null
+                            && u.getId().equals(book.getVendorProfile().getUser().getId())))
+                .orElse(false);
     }
 
     private AppUser findActor(String email) {

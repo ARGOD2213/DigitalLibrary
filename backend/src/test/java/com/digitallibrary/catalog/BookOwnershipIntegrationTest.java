@@ -130,6 +130,28 @@ class BookOwnershipIntegrationTest extends BaseIntegrationTest {
     }
 
     @Test
+    void draft_isHiddenFromPublicAndOtherVendors_butVisibleToOwnerAndAdmin() throws Exception {
+        Book draft = createOwnedBook("Secret Draft", vendorA, new BigDecimal("10.00"));
+        draft.setPublished(false);
+        draft.setStatus("DRAFT");
+        bookRepository.save(draft);
+        String url = "/api/books/" + draft.getId();
+
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(url))
+                .andExpect(status().isNotFound());
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(url)
+                        .header("Authorization", "Bearer " + tokenFor(vendorB)))
+                .andExpect(status().isNotFound());
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(url)
+                        .header("Authorization", "Bearer " + tokenFor(vendorA)))
+                .andExpect(status().isOk());
+        AppUser admin = createUser("draft-admin@example.com", "ROLE_ADMIN");
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(url)
+                        .header("Authorization", "Bearer " + tokenFor(admin)))
+                .andExpect(status().isOk());
+    }
+
+    @Test
     void updatingMissingBook_is404() throws Exception {
         mockMvc.perform(put("/api/books/999999")
                         .header("Authorization", "Bearer " + tokenFor(vendorA))
