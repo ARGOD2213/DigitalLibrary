@@ -40,7 +40,9 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
 
             if (email != null && SecurityContextHolder.getContext().getAuthentication() == null) {
                 UserDetails userDetails = userDetailsService.loadUserByUsername(email);
-                if (jwtService.isTokenValid(token, userDetails)) {
+                // Roles and account status come from the DB on every request, so a role
+                // change or a disabled account takes effect without waiting for expiry.
+                if (userDetails.isEnabled() && jwtService.isTokenValid(token, userDetails)) {
                     UsernamePasswordAuthenticationToken authentication = new UsernamePasswordAuthenticationToken(
                             userDetails,
                             null,
@@ -51,7 +53,9 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
                 }
             }
         } catch (Exception e) {
-            logger.warn("Invalid JWT token provided: " + e.getMessage());
+            // Invalid/expired/tampered token: continue unauthenticated, so protected
+            // endpoints answer 401 via the entry point.
+            logger.debug("Rejected JWT: " + e.getMessage());
         }
 
         filterChain.doFilter(request, response);
