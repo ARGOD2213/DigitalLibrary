@@ -5,11 +5,19 @@ import com.digitallibrary.enums.ContentType;
 import jakarta.persistence.*;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
+import org.hibernate.annotations.DynamicUpdate;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 
+/**
+ * {@code @DynamicUpdate}: Hibernate's UPDATE contains only the columns that changed.
+ * Without it, saving a book (e.g. a new average rating) writes back EVERY column,
+ * including view_count / total_sales as they were when the row was loaded, which
+ * would silently undo atomic increments made by other requests in the meantime.
+ */
 @Entity
 @Table(name = "books")
+@DynamicUpdate
 public class Book {
 
     @Id

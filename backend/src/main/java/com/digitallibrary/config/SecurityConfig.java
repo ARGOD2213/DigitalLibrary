@@ -69,6 +69,7 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.POST, "/api/books/*/favorite").authenticated()
                         .requestMatchers(HttpMethod.DELETE, "/api/books/*/favorite").authenticated()
                         .requestMatchers(HttpMethod.GET, "/api/books/*/favorite/status").authenticated()
+                        .requestMatchers(HttpMethod.POST, "/api/books/*/progress").authenticated()
                         // Vendor / Admin only
                         .requestMatchers("/api/vendor/**", "/api/partner/**").hasAnyRole("ADMIN", "VENDOR")
                         .requestMatchers("/api/admin/**").hasRole("ADMIN")

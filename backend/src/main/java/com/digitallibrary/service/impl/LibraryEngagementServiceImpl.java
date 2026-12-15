@@ -155,8 +155,8 @@ public class LibraryEngagementServiceImpl implements LibraryEngagementService {
         history.setLastReadAt(LocalDateTime.now());
 
         if (firstTimeReading) {
-            book.setViewCount(book.getViewCount() + 1);
-            bookRepository.save(book);
+            // Atomic SQL increment, not book.setViewCount(old + 1): concurrent first reads all count.
+            bookRepository.incrementViewCount(bookId);
         }
 
         ReadingHistory saved = readingHistoryRepository.save(history);
