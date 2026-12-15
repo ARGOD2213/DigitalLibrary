@@ -4,11 +4,16 @@ import com.digitallibrary.dto.BookRequest;
 import com.digitallibrary.dto.BookResponse;
 import com.digitallibrary.dto.PageResponse;
 import com.digitallibrary.dto.ZipContents;
+import com.digitallibrary.entity.AppUser;
 import com.digitallibrary.entity.Book;
+import com.digitallibrary.enums.UserRole;
+import com.digitallibrary.exception.AuthenticationException;
+import com.digitallibrary.exception.ForbiddenException;
 import com.digitallibrary.exception.DuplicateResourceException;
 import com.digitallibrary.exception.ResourceNotFoundException;
 import com.digitallibrary.repository.AppUserRepository;
 import com.digitallibrary.repository.BookRepository;
+import com.digitallibrary.repository.VendorProfileRepository;
 import com.digitallibrary.service.AwsS3Service;
 import com.digitallibrary.service.BookService;
 import com.digitallibrary.service.ZipProcessingService;
@@ -20,6 +25,8 @@ import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.domain.Sort;
+import org.springframework.cache.annotation.CacheEvict;
+import org.springframework.cache.annotation.Cacheable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.multipart.MultipartFile;
@@ -38,12 +45,18 @@ public class BookServiceImpl implements BookService {
     private final FileStorageService fileStorageService;
     private final ZipProcessingService zipProcessingService;
     private final AwsS3Service awsS3Service;
+    private final VendorProfileRepository vendorProfileRepository;
+
+    /** Cache of public catalog pages; every write below evicts it. */
+    public static final String CATALOG_CACHE = "bookCatalog";
 
     public BookServiceImpl(BookRepository bookRepository,
                            AppUserRepository appUserRepository,
                            FileStorageService fileStorageService,
                            ZipProcessingService zipProcessingService,
-                           AwsS3Service awsS3Service) {
+                           AwsS3Service awsS3Service,
+                           VendorProfileRepository vendorProfileRepository) {
+        this.vendorProfileRepository = vendorProfileRepository;
         this.bookRepository = bookRepository;
         this.appUserRepository = appUserRepository;
         this.fileStorageService = fileStorageService;
@@ -53,7 +66,9 @@ public class BookServiceImpl implements BookService {
 
     @Override
     @Transactional
-    public BookResponse addBook(BookRequest bookRequest) {
+    @CacheEvict(cacheNames = CATALOG_CACHE, allEntries = true)
+    public BookResponse addBook(BookRequest bookRequest, String actorEmail) {
+        AppUser actor = findActor(actorEmail);
         checkDuplicateIsbn(bookRequest.getIsbn(), null);
         Book book = new Book(
                 bookRequest.getTitle(),
@@ -63,10 +78,13 @@ public class BookServiceImpl implements BookService {
                 bookRequest.getAvailableCopies()
         );
         applyEditableFields(book, bookRequest);
+        assignOwner(book, actor);
         return BookResponse.fromEntity(bookRepository.save(book));
     }
 
     @Override
+    @Cacheable(cacheNames = CATALOG_CACHE,
+            key = "#page + ':' + #size + ':' + #sortBy + ':' + #sortDirection")
     public PageResponse<BookResponse> getAllBooks(int page, int size, String sortBy, String sortDirection) {
         Sort.Direction direction = "desc".equalsIgnoreCase(sortDirection) ? Sort.Direction.DESC : Sort.Direction.ASC;
         Pageable pageable = PageRequest.of(page, size, Sort.by(direction, resolveSortField(sortBy)));
@@ -87,17 +105,21 @@ public class BookServiceImpl implements BookService {
     }
 
     @Override
+    @Transactional
     public BookResponse getBookById(Long id) {
         Book book = findBookOrThrow(id);
-        book.setViewCount(book.getViewCount() + 1);
-        bookRepository.save(book);
-        return BookResponse.fromEntity(book);
+        bookRepository.incrementViewCount(id);
+        BookResponse response = BookResponse.fromEntity(book);
+        response.setViewCount(book.getViewCount() + 1);
+        return response;
     }
 
     @Override
     @Transactional
-    public BookResponse updateBook(Long id, BookRequest bookRequest) {
+    @CacheEvict(cacheNames = CATALOG_CACHE, allEntries = true)
+    public BookResponse updateBook(Long id, BookRequest bookRequest, String actorEmail) {
         Book existingBook = findBookOrThrow(id);
+        assertCanModify(existingBook, findActor(actorEmail));
         checkDuplicateIsbn(bookRequest.getIsbn(), id);
         applyEditableFields(existingBook, bookRequest);
         return BookResponse.fromEntity(bookRepository.save(existingBook));
@@ -105,6 +127,7 @@ public class BookServiceImpl implements BookService {
 
     @Override
     @Transactional
+    @CacheEvict(cacheNames = CATALOG_CACHE, allEntries = true)
     public void deleteBook(Long id) {
         Book book = findBookOrThrow(id);
         book.setDeletedAt(LocalDateTime.now());
@@ -116,8 +139,10 @@ public class BookServiceImpl implements BookService {
 
     @Override
     @Transactional
-    public BookResponse publishBook(Long id) {
+    @CacheEvict(cacheNames = CATALOG_CACHE, allEntries = true)
+    public BookResponse publishBook(Long id, String actorEmail) {
         Book book = findBookOrThrow(id);
+        assertCanModify(book, findActor(actorEmail));
         book.setPublished(true);
         book.setStatus("PUBLISHED");
         return BookResponse.fromEntity(bookRepository.save(book));
@@ -125,8 +150,10 @@ public class BookServiceImpl implements BookService {
 
     @Override
     @Transactional
-    public BookResponse unpublishBook(Long id) {
+    @CacheEvict(cacheNames = CATALOG_CACHE, allEntries = true)
+    public BookResponse unpublishBook(Long id, String actorEmail) {
         Book book = findBookOrThrow(id);
+        assertCanModify(book, findActor(actorEmail));
         book.setPublished(false);
         book.setStatus("DRAFT");
         return BookResponse.fromEntity(bookRepository.save(book));
@@ -134,28 +161,26 @@ public class BookServiceImpl implements BookService {
 
     @Override
     @Transactional
+    @CacheEvict(cacheNames = CATALOG_CACHE, allEntries = true)
     public BookResponse uploadPartnerContent(BookRequest bookRequest, MultipartFile file, String uploaderEmail) {
         checkDuplicateIsbn(bookRequest.getIsbn(), null);
+        AppUser uploader = findActor(uploaderEmail);
         StoredFile storedFile = fileStorageService.store(file);
-        Long uploaderId = appUserRepository.findByEmail(uploaderEmail)
-                .orElseThrow(() -> new ResourceNotFoundException("Uploader account not found"))
-                .getId();
 
         Book book = new Book();
         applyEditableFields(book, bookRequest);
         book.setFileName(storedFile.getFileName());
         book.setFileUrl(storedFile.getFileUrl());
-        book.setUploadedByUserId(uploaderId);
+        assignOwner(book, uploader);
         return BookResponse.fromEntity(bookRepository.save(book));
     }
 
     @Override
     @Transactional
+    @CacheEvict(cacheNames = CATALOG_CACHE, allEntries = true)
     public BookResponse uploadZipBundle(MultipartFile zipFile, String uploaderEmail) {
         ZipContents zipContents = zipProcessingService.processZipFile(zipFile);
-        Long uploaderId = appUserRepository.findByEmail(uploaderEmail)
-                .orElseThrow(() -> new ResourceNotFoundException("Uploader account not found"))
-                .getId();
+        AppUser uploader = findActor(uploaderEmail);
 
         Map<String, Object> meta = zipContents.getMetadata();
 
@@ -175,7 +200,7 @@ public class BookServiceImpl implements BookService {
         book.setFileName(zipContents.getBookFileKey());
         book.setFileUrl(zipContents.getBookFileUrl());
         book.setCoverImageUrl(zipContents.getCoverFileUrl());
-        book.setUploadedByUserId(uploaderId);
+        assignOwner(book, uploader);
         book.setPublished(true);
         book.setStatus("PUBLISHED");
 
@@ -198,6 +223,38 @@ public class BookServiceImpl implements BookService {
             throw new ResourceNotFoundException("Book has no attached digital file key");
         }
         return awsS3Service.generatePresignedUrl(fileKey, 2880); // 48-hour pre-signed URL
+    }
+
+    private AppUser findActor(String email) {
+        return appUserRepository.findByEmail(email)
+                .orElseThrow(() -> new AuthenticationException("Authenticated account not found"));
+    }
+
+    /** Records who owns a new book; a vendor's books are also linked to their vendor profile. */
+    private void assignOwner(Book book, AppUser owner) {
+        book.setUploadedByUserId(owner.getId());
+        if (owner.getRole() == UserRole.ROLE_VENDOR) {
+            vendorProfileRepository.findByUserId(owner.getId()).ifPresent(book::setVendorProfile);
+        }
+    }
+
+    /**
+     * Object-level authorisation: the URL rules only say "vendors may edit books";
+     * this enforces "a vendor may edit only their own books". Admins may edit any.
+     */
+    private void assertCanModify(Book book, AppUser actor) {
+        if (actor.getRole() == UserRole.ROLE_ADMIN) {
+            return;
+        }
+        boolean uploader = actor.getId().equals(book.getUploadedByUserId());
+        boolean vendorOwner = book.getVendorProfile() != null
+                && book.getVendorProfile().getUser() != null
+                && actor.getId().equals(book.getVendorProfile().getUser().getId());
+        if (!uploader && !vendorOwner) {
+            log.warn("User id={} denied modification of book id={} owned by user id={}",
+                    actor.getId(), book.getId(), book.getUploadedByUserId());
+            throw new ForbiddenException("You can only modify books you own");
+        }
     }
 
     private Book findBookOrThrow(Long id) {

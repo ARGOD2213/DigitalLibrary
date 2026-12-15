@@ -4,10 +4,14 @@ import com.digitallibrary.entity.Book;
 import com.digitallibrary.enums.AccessType;
 import com.digitallibrary.enums.ContentType;
 
+import java.io.Serializable;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 
-public class BookResponse {
+public class BookResponse implements Serializable {
+
+    private static final long serialVersionUID = 1L;
+
 
     private Long id;
     private String title;

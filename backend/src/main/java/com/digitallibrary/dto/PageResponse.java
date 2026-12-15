@@ -2,10 +2,15 @@ package com.digitallibrary.dto;
 
 import org.springframework.data.domain.Page;
 
+import java.io.Serializable;
+import java.util.ArrayList;
 import java.util.List;
 
 // A frontend-friendly shape for paginated data.
-public class PageResponse<T> {
+public class PageResponse<T> implements Serializable {
+
+    private static final long serialVersionUID = 1L;
+
 
     private List<T> content;
     private int page;
@@ -20,7 +25,7 @@ public class PageResponse<T> {
 
     public static <T> PageResponse<T> fromPage(Page<T> pageData) {
         PageResponse<T> response = new PageResponse<>();
-        response.setContent(pageData.getContent());
+        response.setContent(new ArrayList<>(pageData.getContent()));
         response.setPage(pageData.getNumber());
         response.setSize(pageData.getSize());
         response.setTotalElements(pageData.getTotalElements());

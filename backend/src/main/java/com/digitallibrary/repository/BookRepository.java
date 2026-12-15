@@ -4,6 +4,7 @@ import com.digitallibrary.entity.Book;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
@@ -18,6 +19,16 @@ public interface BookRepository extends JpaRepository<Book, Long> {
 
     // Active book by id
     Optional<Book> findByIdAndDeletedAtIsNull(Long id);
+
+    /** Atomic in-database increment: no lost updates when many readers open the same book. */
+    @Modifying
+    @Query("UPDATE Book b SET b.viewCount = b.viewCount + 1 WHERE b.id = :id")
+    int incrementViewCount(@Param("id") Long id);
+
+    /** Atomic in-database increment used when an order is paid. */
+    @Modifying
+    @Query("UPDATE Book b SET b.totalSales = b.totalSales + 1 WHERE b.id = :id")
+    int incrementTotalSales(@Param("id") Long id);
 
     // Backward-compatible search delegate
     default Page<Book> findByTitleContainingIgnoreCaseOrAuthorContainingIgnoreCase(String title, String author, Pageable pageable) {

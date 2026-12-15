@@ -25,6 +25,7 @@ public class BookRequest {
     @Min(value = 0, message = "Available copies must be zero or positive")
     private int availableCopies = 100;
 
+    @jakarta.validation.constraints.DecimalMin(value = "0.00", message = "Price must be zero or positive")
     private BigDecimal price = BigDecimal.ZERO;
 
     private boolean free = false;
