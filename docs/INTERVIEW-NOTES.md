@@ -220,8 +220,9 @@ sorted lists. View counts in cached pages can be up to one TTL stale.
 `CacheConfig.LoggingCacheErrorHandler` logs and swallows cache errors, so
 `@Cacheable` methods just hit PostgreSQL. Redis timeouts are 500 ms so requests do
 not hang. A failed eviction is logged at ERROR because the entry may then be stale
-until its TTL. `RedisOutageIntegrationTest` boots the whole app against a closed
-Redis port and checks catalog, login and health.
+until its TTL. The access-token deny-list fails open (see "Redis is down. Fail open
+or fail closed for the deny-list?"). `RedisOutageIntegrationTest` boots the whole app
+against a closed Redis port and checks catalog, login, a signed-in call and health.
 
 **Cache stampede?**
 Not handled: when a hot key expires, concurrent misses all query PostgreSQL. For
