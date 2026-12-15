@@ -1,200 +1,639 @@
 # Digital Library
 
-A full-stack digital publishing and library platform — readers browse and buy books,
-vendors publish and sell their own catalog, and admins moderate the whole thing.
-Started as a learning project; grew into a real multi-role platform.
+A full-stack digital publishing platform. **Readers** browse, buy or subscribe, review and track
+their reading. **Vendors** apply, publish their own books (single file or ZIP bundle) and see
+their commission on every sale. **Admins** approve vendors, moderate the catalog, read the audit
+trail and can send questions to Gemini from an admin-only endpoint.
 
-## What it does
+This README is a **knowledge-transfer document**. Read it once from top to bottom and you should be
+able to take any endpoint, find its controller, service and table, and explain what happens when two
+requests race, when Redis is down, or when a token is stolen.
+Short interview Q&A: [docs/INTERVIEW-NOTES.md](docs/INTERVIEW-NOTES.md).
 
-- **Readers**: browse/search the catalog, subscribe to plans, buy books, leave reviews,
-  favorite titles, track reading history, get recommendations.
-- **Vendors**: apply for a vendor account, publish books (single files or ZIP bundles via S3),
-  track commissions on sales.
-- **Admins**: approve vendor applications, review audit logs, moderate the catalog.
-- **Platform**: JWT auth with refresh-token rotation, role-based access (reader/vendor/admin),
-  Redis-backed caching and distributed rate limiting, AOP-based audit logging, payment webhooks
-  (mock/Stripe/Razorpay), AWS S3/SES/SNS integration (mockable for local dev).
+**Contents**
+1. [What it does and the tech stack](#1-tech-stack)
+2. [Architecture](#2-architecture)
+3. [Project structure](#3-project-structure)
+4. [Database](#4-database)
+5. [API walkthrough (every endpoint)](#5-api-walkthrough)
+6. [Cross-cutting concerns](#6-cross-cutting-concerns)
+7. [How to run and how to test](#7-how-to-run-and-how-to-test)
+8. [Not implemented / known limits](#8-not-implemented--known-limits)
 
-## Tech stack
+---
 
-| | |
-|---|---|
-| Backend | Java 17, Spring Boot 3.5, Spring Security, Spring Data JPA, Flyway, Spring AOP, Spring AI (Gemini, admin-only) |
-| Frontend | React 18, MUI |
-| Data | PostgreSQL 16, Redis 7 |
-| Infra | Docker / docker compose, nginx, GitHub Actions |
-| Cloud | AWS S3 (pre-signed URLs), SES, SNS — mocked locally |
-| Tests | JUnit 5, MockMvc, Testcontainers (real PostgreSQL + Redis), AssertJ, JaCoCo |
+## 1. Tech stack
 
-## Architecture
+| Layer | Technology | Used for |
+|---|---|---|
+| Language / framework | Java 17, Spring Boot 3.5 | REST API |
+| Security | Spring Security, JJWT (HS256), BCrypt | login, JWT access tokens, roles |
+| Data | Spring Data JPA (Hibernate), PostgreSQL 16, Flyway | tables, migrations, locking |
+| Cache / limits | Redis 7, Spring Cache, Bucket4j | catalog cache, shared rate limit, in-memory fallback |
+| Cross-cutting | Spring AOP | `@Audited` audit trail |
+| AI | Spring AI + Google Gemini (admin only) | `POST /api/admin/ai/ask` |
+| Cloud | AWS S3 (pre-signed URLs), SES (email), SNS (SMS), all mockable | files and notifications |
+| Frontend | React 18, MUI, nginx | single-page app |
+| Tests | JUnit 5, MockMvc, Testcontainers (real PostgreSQL + Redis), AssertJ, JaCoCo | 96 backend tests |
+| Delivery | Docker, docker compose, GitHub Actions | build, test, images |
+
+---
+
+## 2. Architecture
 
 ```mermaid
 flowchart LR
     B[Browser - React SPA] -->|/api/*| N[nginx]
+    GW[Payment gateway] -->|signed webhook| N
     N -->|X-Forwarded-For| RL
-    subgraph API[Spring Boot backend]
+
+    subgraph API[Spring Boot backend - port 8000]
         RL[RateLimitFilter] --> JWT[JwtAuthenticationFilter]
-        JWT --> SEC[URL rules + @PreAuthorize]
+        JWT --> SEC[SecurityConfig URL rules<br/>+ @PreAuthorize]
         SEC --> C[Controllers]
         C -. "@Audited (AOP)" .-> AUD[AuditAspect]
         C --> S[Services - @Transactional]
+        S --> REPO[Repositories - Spring Data JPA]
+        EH[GlobalExceptionHandler] -.maps exceptions to HTTP codes.- C
     end
-    RL <-->|INCR window counters| R[(Redis)]
+
+    RL <-->|INCR per-minute counter| R[(Redis)]
     S <-->|"@Cacheable catalog / plans"| R
-    S --> PG[(PostgreSQL - Flyway)]
+    REPO --> PG[(PostgreSQL<br/>Flyway V1-V3)]
     AUD --> PG
-    S --> AWS[S3 / SES / SNS]
-    GW[Payment gateway] -->|signed webhook| C
+    S --> AWS[S3 / SES / SNS<br/>mock by default]
+    S --> AI[Gemini via Spring AI]
 ```
 
-Request path for an authenticated call:
+**What each box does**
 
-1. **RateLimitFilter** keys the caller by IP (X-Forwarded-For only trusted from private proxies) and checks a per-minute window in Redis; falls back to an in-memory bucket if Redis is down. Over budget: `429` + `Retry-After`.
-2. **JwtAuthenticationFilter** validates the HS256 access token and loads the user from PostgreSQL, so role changes and disabled accounts apply immediately. Bad/expired token: request continues anonymous and ends in `401`.
-3. **Authorization**: URL rules (`/api/admin/**` admin only, book writes vendor/admin) and `@PreAuthorize`, then object-level checks in services (a vendor may only change their own books; paid content needs a purchase or subscription). Authenticated but not allowed: `403`.
-4. **Service** runs in a transaction; reads of the public catalog come from Redis when cached.
-5. **AuditAspect** records `@Audited` controller calls (success or failure, user, IP, entity id) after the business transaction has finished.
+- **nginx** serves the React build and forwards `/api/*` to the backend, adding the caller's IP to
+  `X-Forwarded-For`.
+- **RateLimitFilter** (`ratelimit/`) is the first filter. It finds the client IP with
+  `ClientIpResolver`, then asks `RedisFallbackRateLimiter` whether this IP has budget left this
+  minute (60/min normally, 10/min for login, register and OTP). Over budget gives `429` with
+  `Retry-After`. If Redis is down it falls back to an in-memory bucket per instance.
+- **JwtAuthenticationFilter** (`security/`) reads `Authorization: Bearer <token>`, checks the
+  signature and expiry with `JwtService`, and loads the user from the database on every request, so a
+  role change or a disabled account takes effect at once. A bad token is not an error here: the
+  request continues as anonymous and protected endpoints answer `401`.
+- **SecurityConfig URL rules and `@PreAuthorize`** decide role access (`401` if anonymous, `403` if
+  the role is wrong). Object-level rules ("only your own book", "only your own review") live in the
+  services and throw `ForbiddenException` (`403`).
+- **Controllers** (`controller/`) only translate HTTP into a service call and wrap the result in the
+  `ApiResponse` envelope.
+- **Services** (`service/impl/`) hold the business rules, the transaction boundaries
+  (`@Transactional`), the cache annotations and the locking decisions.
+- **Repositories** (`repository/`) are Spring Data interfaces. The special ones are the row locks
+  (`findByTransactionIdForUpdate`, `findByTokenForUpdate`) and the atomic counters
+  (`incrementViewCount`, `incrementTotalSales`).
+- **AuditAspect** (`audit/`) writes an `audit_logs` row after every `@Audited` controller method, for
+  success and for failure.
+- **GlobalExceptionHandler** (`exception/`) turns exceptions into one JSON error shape with the right
+  status code.
+- **PostgreSQL** is the only hard dependency. **Redis** is optional at runtime (cache and shared rate
+  limit). **AWS** calls are only logged while `AWS_MOCK_ENABLED=true` (the default).
 
-### Refresh-token rotation
+---
 
-```mermaid
-sequenceDiagram
-    participant C as Client
-    participant A as /api/auth
-    participant DB as refresh_tokens
-    C->>A: login
-    A->>DB: insert sha256(R1), family F
-    A-->>C: access token + R1
-    C->>A: refresh(R1)
-    A->>DB: SELECT ... FOR UPDATE R1
-    A->>DB: R1 revoked (ROTATED), insert R2 in F
-    A-->>C: access token + R2
-    Note over C,A: attacker replays stolen R1
-    C->>A: refresh(R1)
-    A->>DB: R1 already ROTATED: revoke every token in F (REUSE_DETECTED)
-    A-->>C: 401 - R2 is dead too, user must log in again
-```
-
-### Payment webhook
-
-```mermaid
-sequenceDiagram
-    participant G as Gateway
-    participant P as PaymentService
-    participant DB as PostgreSQL
-    G->>P: POST /api/payments/webhook/{gateway} + X-Webhook-Signature
-    P->>P: verify HMAC-SHA256 (constant time), optional t= timestamp tolerance
-    P->>DB: SELECT payment FOR UPDATE
-    alt already SUCCESS
-        P-->>G: 200, no side effects
-    else FAILED event
-        P->>DB: payment + order FAILED
-    else SUCCESS event
-        P->>DB: payment SUCCESS, order PAID, atomic sales increments
-        P-->>G: 200
-    end
-```
-
-## Security model
-
-| Concern | Implementation |
-|---|---|
-| Authentication | Short-lived (15 min default) HS256 access JWT; opaque 256-bit refresh token, stored only as SHA-256 |
-| Refresh rotation | New refresh token on every use; replay of a rotated token revokes the whole family; row lock prevents two concurrent refreshes both succeeding |
-| Logout | `/api/auth/logout` revokes the session's family; `/api/auth/logout-all` revokes every session. Access tokens expire on their own (stateless) |
-| 401 vs 403 | 401 = no/invalid/expired credentials (entry point); 403 = authenticated but not permitted (access-denied handler, `ForbiddenException`) |
-| Roles | `ROLE_USER`, `ROLE_VENDOR`, `ROLE_ADMIN`, read from the DB on each request |
-| Object ownership | Vendors can update/publish/unpublish only their own books; only admins delete |
-| Paid content | Pre-signed URL (60 min) only for free books, admins, owners, buyers with a PAID order, active subscribers |
-| Brute force | Stricter rate limit on login/register/OTP; OTP locks after 3 wrong attempts (counter survives the 401) |
-| Webhooks | HMAC-SHA256 per gateway, fail closed if no secret, constant-time compare, optional timestamp tolerance |
-| Audit | `@Audited` on auth, book, payment and vendor-approval actions, including failures |
-
-## Design decisions and trade-offs
-
-- **Stateless access tokens + stateful refresh tokens.** No DB lookup to validate a JWT signature, but the user row is loaded per request anyway (roles/status), and access tokens cannot be revoked before expiry; the short lifetime bounds that window.
-- **Reuse detection is strict.** Two tabs refreshing with the same token at the same moment: one wins, the other is treated as a replay and the family is revoked. Safer than a grace period, at the cost of an occasional forced re-login.
-- **Pessimistic locks where money or sessions are involved.** `FOR UPDATE` on payment and refresh-token rows serialises duplicates without needing retries; contention is per row, so it does not limit throughput across users.
-- **Atomic counters.** `UPDATE ... SET total_sales = total_sales + 1` instead of read-modify-write, so concurrent purchases/views do not lose updates.
-- **Fixed-window rate limit in Redis.** One Lua `INCR` + `PEXPIRE` per request, shared by all instances. Allows up to 2x the limit across a window boundary; a sliding window would be more precise but costs more Redis work.
-- **Redis is optional at runtime.** Cache errors are logged and bypassed; the limiter falls back to per-instance buckets; health reports `redis: DOWN` but stays 200. PostgreSQL is the only hard dependency.
-- **Cache eviction is coarse.** Any book write evicts all catalog pages (`allEntries`). Simple and always correct; fine while writes are rare compared with reads. TTL (5 min) bounds staleness of counters such as views.
-- **Audit at the controller boundary.** The aspect runs after the service transaction, so an audit failure can never roll back a business change, and failed calls are still recorded.
-
-## Failure modes
-
-| Failure | Behaviour |
-|---|---|
-| Redis down | Catalog served from PostgreSQL; rate limiting continues per instance; health = degraded (200) |
-| PostgreSQL down | Health 503; requests fail with 500 |
-| Gateway retries a webhook | Second delivery returns 200 with no side effects |
-| Concurrent duplicate webhooks | Row lock serialises them; exactly one credits the order |
-| Stolen refresh token replayed | Family revoked, 401, warning logged |
-| Expired/forged/disabled-user JWT | 401 |
-| Vendor edits another vendor's book | 403, audited as FAILURE |
-
-## API overview
-
-| Area | Endpoints |
-|---|---|
-| Auth | `POST /api/auth/register`, `/login`, `/refresh`, `/logout`, `/logout-all` |
-| Catalog | `GET /api/books`, `/api/books/{id}`, `/api/books/search`; vendor/admin `POST/PUT /api/books`, `PATCH /{id}/publish|unpublish`, uploads; admin `DELETE` |
-| Content | `GET /api/books/{id}/access-url` (entitled readers) |
-| Engagement | reviews, favorites, reading progress, recommendations under `/api/books/{id}/...` and `/api/users/me/...` |
-| Payments | `POST /api/payments/checkout`, `POST /api/payments/webhook/{gateway}`, `GET /api/payments/me` |
-| Subscriptions | `GET /api/subscriptions/plans`, admin `POST /plans`, `POST /subscribe/{planId}`, `GET /me` |
-| Vendors | `POST /api/vendors/apply`, admin `GET /pending`, `PUT /{id}/approve|reject`, vendor `GET /me/books`, `/me/commissions` |
-| Admin | `GET /api/admin/audit-logs`, `POST /api/admin/ai/ask` |
-| Ops | `GET /api/health` |
-
-## Project structure
+## 3. Project structure
 
 ```text
-backend/
-  src/main/java/com/digitallibrary/
-    audit/         @Audited annotation + AOP aspect
-    config/        security, CORS, cache (TTLs, fail-open error handler), AWS
-    controller/    REST endpoints
-    dto/ entity/ repository/ enums/
-    exception/     ApiResponse error mapping (401/403/404/409/...)
-    ratelimit/     Redis + in-memory fallback rate limiter, servlet filter
-    security/      JWT service and filter, user details
-    service/impl/  business logic
-    web/           client IP resolution
-  src/main/resources/db/migration/   Flyway migrations
-  src/test/java/com/digitallibrary/  integration tests (Testcontainers) + unit tests
-frontend/          React app (nginx in production)
-tools/traffic-bot/ local-only traffic generator (node --test)
+backend/src/main/java/com/digitallibrary/
+  DigitalLibraryApplication.java   entry point; @EnableCaching and @EnableScheduling
+  audit/
+    Audited.java                   annotation: @Audited(action = "BOOK_CREATE", entity = "Book")
+    AuditAspect.java               AOP advice that saves an audit_logs row (SUCCESS / FAILURE)
+  bootstrap/
+    DataInitializer.java           seeds demo users and books on startup (SEED_DEMO_DATA)
+  config/
+    SecurityConfig.java            filter chain, URL rules, CORS, 401/403 JSON handlers, BCrypt
+    CacheConfig.java               Redis TTL per cache + fail-open cache error handler
+    AwsConfig.java                 S3 client and presigner beans
+  controller/                      one class per area, HTTP only (see section 5)
+  dto/                             request/response classes; ApiResponse is the common JSON envelope
+  entity/                          JPA entities, one per table
+  enums/                           UserRole, SubscriptionPlan, ContentType, AccessType
+  exception/                       custom exceptions + GlobalExceptionHandler
+  ratelimit/
+    RateLimitFilter.java           servlet filter: picks the budget, writes 429
+    RateLimiter.java               small interface (tryAcquire) so the filter can be unit tested
+    RedisFallbackRateLimiter.java  Redis fixed window (Lua INCR) + Bucket4j fallback
+  repository/                      Spring Data JPA interfaces
+  scheduler/
+    SubscriptionExpiryScheduler.java  nightly job: ACTIVE subscriptions past end date -> EXPIRED
+  security/
+    JwtService.java                create / parse / validate HS256 tokens
+    JwtAuthenticationFilter.java   Bearer token -> SecurityContext (user loaded from DB)
+    CustomUserDetailsService.java  loads a user by email for Spring Security
+  service/                         interfaces (what the app can do)
+  service/impl/                    implementations (how): AuthServiceImpl, BookServiceImpl,
+                                   PaymentServiceImpl, RefreshTokenServiceImpl, OtpServiceImpl, ...
+  storage/
+    FileStorageService.java        "store an uploaded file" abstraction
+    S3FileStorageService.java      @Primary: stores uploads in S3 (or mock)
+    LocalFileStorageService.java   local folder, served by FileController
+  web/
+    ClientIpResolver.java          trusted client IP for rate limiting and audit
+backend/src/main/resources/
+  application.properties           all settings, overridable with environment variables
+  db/migration/V1..V3              Flyway SQL migrations (the schema lives here, not in Hibernate)
+backend/src/test/java/com/digitallibrary/
+  BaseIntegrationTest.java         starts PostgreSQL + Redis containers, cleans tables per test
+  ai/ auth/ catalog/ concurrency/ engagement/ otp/ ratelimit/ resilience/ security/ subscription/ vendor/ web/
+frontend/                          React app (served by nginx in Docker)
+tools/traffic-bot/                 local traffic generator (node --test)
+docker-compose.yml                 postgres, redis, backend, frontend
+.github/workflows/ci-cd.yml        CI: mvn verify, frontend build, tool tests; manual deploy
 ```
 
-## Run locally
+**Layering rule:** `Controller -> Service -> Repository -> table`. Two controllers use a repository
+directly: `AuditLogController` (read-only paged queries, nothing to put in a service) and
+`OtpController` (looks up the caller before calling `OtpService`).
 
-Postgres and Redis run in Docker; the backend and frontend run natively for hot reload.
-From the repo root:
+---
 
+## 4. Database
+
+The schema is owned by **Flyway**: `V1__init_schema.sql`, `V2__refresh_token_families.sql`,
+`V3__duplicate_guards.sql`. Hibernate runs with `ddl-auto=validate`, so if an entity and a migration
+disagree, the app (and the test suite) fails at startup instead of silently changing the schema.
+
+### 4.1 Tables the code uses
+
+| Table | Key columns | Constraints / indexes | Why |
+|---|---|---|---|
+| `users` | `email`, `username`, `password` (BCrypt), `role`, `status` | `UNIQUE(email)`, `UNIQUE(username)` | Stops duplicate accounts even when two sign-ups race. `status` lets an admin disable an account (checked on every request). |
+| `refresh_tokens` | `token` (SHA-256 hash), `family_id`, `revoked`, `revoked_reason`, `expires_at`, `replaced_by_token` | `UNIQUE(token)`, `idx_refresh_tokens_family`, `idx_refresh_tokens_user`, FK `user_id ON DELETE CASCADE` | Only the hash is stored, so a DB leak gives no usable tokens. `family_id` groups the rotations of one login so reuse revokes the whole family; the indexes make "revoke family" and "revoke all of a user's" fast. |
+| `otps` | `target`, `type`, `code`, `attempt_count`, `is_used`, `expires_at` | `idx_otps_target_type` (V3) | `attempt_count` limits guessing to 3; `is_used` makes a code single use; the index serves the verify and "5 per hour" queries. |
+| `vendor_profiles` | `user_id`, `store_name`, `commission_rate`, `status` | `UNIQUE(user_id)` | One vendor profile per user, so a double-submitted application cannot create two. |
+| `books` | `title`, `author_name`, `category_name`, `isbn`, `price`, `is_published`, `status`, `uploaded_by_user_id`, `vendor_profile_id`, `view_count`, `total_sales`, `average_rating`, `deleted_at` | `idx_books_vendor`, `idx_books_status` (and `idx_books_author` / `idx_books_category` on the unused `author_id` / `category_id`) | `deleted_at` is the soft delete (orders and reviews still point to the row). `uploaded_by_user_id` / `vendor_profile_id` are the ownership used by "only your own book". Counters are only changed with atomic `UPDATE ... SET x = x + 1`. |
+| `orders` | `order_number`, `user_id`, `total_amount`, `platform_fee`, `status` | `UNIQUE(order_number)`, `idx_orders_user` | `status` goes PENDING -> PAID / FAILED. A PAID order containing a book is what entitles a buyer to read it. |
+| `order_items` | `order_id`, `book_id`, `vendor_profile_id`, `price`, `vendor_earning`, `platform_commission` | FK `order_id ON DELETE CASCADE` | One row per book in the order; keeps the money split at the moment of sale. |
+| `payments` | `transaction_id`, `payment_gateway`, `amount`, `status`, `order_id` | `UNIQUE(transaction_id)`, `idx_payments_user` | `transaction_id` is the idempotency key for webhooks; the row is locked with `SELECT ... FOR UPDATE` while a webhook is processed. |
+| `commissions` | `vendor_profile_id`, `order_item_id`, `gross_amount`, `platform_commission`, `vendor_earning`, `status` | FKs | The vendor's earnings ledger, shown at `GET /api/vendors/me/commissions`. |
+| `subscription_plans` | `name`, `plan_type`, `price`, `duration_days`, `is_active` | - | Plans an admin creates; cached for 10 minutes. |
+| `user_subscriptions` | `user_id`, `plan_id`, `status`, `start_date`, `end_date` | `idx_user_subscriptions_user`, **`uk_one_active_subscription_per_user`** = `UNIQUE(user_id) WHERE status = 'ACTIVE'` (V3) | Partial unique index: a user can have many CANCELLED / EXPIRED rows but never two ACTIVE ones, even if two subscribe calls race. |
+| `reviews` | `user_id`, `book_id`, `rating` (CHECK 1-5), `comment`, `is_moderated` | **`uk_user_book_review` = `UNIQUE(user_id, book_id)`** (V3), `idx_reviews_book` (V3) | One review per user per book; posting again updates it. The index serves the public review list. |
+| `favorites` | `user_id`, `book_id` | `uk_user_book_favorite = UNIQUE(user_id, book_id)` | Favouriting twice can never create two rows. |
+| `reading_history` | `user_id`, `book_id`, `last_page_read`, `progress_percentage`, `last_read_at` | `uk_user_book_history = UNIQUE(user_id, book_id)` | One progress row per user per book, updated in place. |
+| `audit_logs` | `username`, `action`, `entity`, `entity_id`, `ip_address`, `status`, `details` | `idx_audit_logs_user`, FK `user_id ON DELETE SET NULL` | Who did what, from where, success or failure. `SET NULL` keeps the history when a user is deleted. |
+
+### 4.2 Tables that exist but no code uses yet
+
+`authors`, `categories`, `book_files` and `notifications` are in V1 (with entities) for a planned
+normalised catalog and in-app notifications. Books currently store `author_name` and `category_name`
+as text.
+
+### 4.3 The database techniques in one place
+
+| Problem | Technique | Where |
+|---|---|---|
+| Two identical inserts at the same moment | `UNIQUE` constraint / partial unique index; the loser gets `DataIntegrityViolationException`, mapped to `409` | `users`, `vendor_profiles`, `favorites`, `reading_history`, `reviews`, `user_subscriptions`, `payments.transaction_id` |
+| Two requests changing the same row (money, sessions) | Pessimistic lock `SELECT ... FOR UPDATE` (`@Lock(PESSIMISTIC_WRITE)`) | `PaymentRepository.findByTransactionIdForUpdate`, `RefreshTokenRepository.findByTokenForUpdate` |
+| Counters incremented by many users at once | Atomic SQL `UPDATE books SET view_count = view_count + 1` (no read-modify-write) | `BookRepository.incrementViewCount`, `incrementTotalSales` |
+| Saving one field of a stale entity overwrites others | `@DynamicUpdate` on `Book`: the UPDATE contains only changed columns | `entity/Book.java` |
+| An exception must not undo a security write | `@Transactional(noRollbackFor = AuthenticationException.class)` | `RefreshTokenServiceImpl.rotateRefreshToken`, `OtpServiceImpl.verifyOtp` |
+| Deleting data that other rows reference | Soft delete (`deleted_at`) | `BookServiceImpl.deleteBook` |
+| Optimistic locking (`@Version`) | **Not used.** The handler maps `ObjectOptimisticLockingFailureException` to 409 in case it is added | - |
+
+---
+
+## 5. API walkthrough
+
+**Response envelope** (`dto/ApiResponse`):
+
+```json
+{ "success": true, "message": "Login successful", "data": { "...": "..." }, "timestamp": "2026-12-15T10:00:00" }
+```
+
+Errors use the same shape with `success: false` (see [6.2](#62-error-handling)). Paged results put a
+`PageResponse` in `data`: `content`, `page`, `size`, `totalElements`, `totalPages`, `first`, `last`.
+
+**Who can call it:** *Public* = no token; *Signed in* = any valid access token (`ROLE_USER`,
+`ROLE_VENDOR` or `ROLE_ADMIN`); *Vendor/Admin*; *Admin*. Unless stated otherwise, a missing or bad
+token on a protected endpoint gives `401`, and a valid token with the wrong role gives `403`.
+
+**Interview angles** are listed per endpoint; an angle that does not apply is left out.
+
+### 5.1 Auth: `AuthController` -> `AuthServiceImpl`
+
+#### `POST /api/auth/register`
+- **Who:** Public. Rate limit 10/min per IP. Audited as `USER_REGISTER`.
+- **Request:** `{"username":"asha","email":"asha@example.com","password":"secret123","fullName":"Asha Rao","phoneNumber":"9999999999"}`
+- **Response `200`:** `data` = `UserResponse` `{id, name, email, role:"ROLE_USER", subscriptionPlan:"FREE"}`
+- **Flow:** `AuthController.register()` -> `AuthServiceImpl.register()` -> `AppUserRepository.findByEmail()`, `existsByUsername()`, `save()` -> table `users`
+  1. Bean Validation checks the body (`@NotBlank`, `@Email`, username 3-50 characters, password 6+).
+  2. Email or username already exists -> `IllegalArgumentException` -> `400`.
+  3. Password is hashed with BCrypt; the role is always `ROLE_USER` (the client cannot choose a role).
+  4. Row saved; the response contains no password.
+- **Duplicates / concurrency:** the "exists?" check gives a friendly message but is not race proof. If
+  two sign-ups with the same email arrive together, both pass the check; `UNIQUE(email)` rejects the
+  second insert -> `409`. A duplicate account is impossible.
+- **Transaction:** `@Transactional` on `register()`.
+- **Security:** BCrypt (salted, slow); the strict per-IP rate limit slows sign-up spam.
+
+#### `POST /api/auth/login`
+- **Who:** Public. Rate limit 10/min per IP. Audited as `USER_LOGIN` (the claimed email is recorded even on failure).
+- **Request:** `{"email":"asha@example.com","password":"secret123"}`
+- **Response `200`:** `data` = `AuthResponse` `{token, refreshToken, user}`. `token` is a 15-minute JWT; `refreshToken` is an opaque random string.
+- **Flow:** `AuthController.login()` -> `AuthServiceImpl.login()` -> `AuthenticationManager.authenticate()` (uses `CustomUserDetailsService` + BCrypt) -> `JwtService.generateToken()` -> `RefreshTokenServiceImpl.createRefreshToken()` -> table `refresh_tokens`
+  1. Spring Security loads the user by email and compares the BCrypt hash.
+  2. Wrong password -> `BadCredentialsException` -> `401 "Invalid email or password"`. Unknown email gives the same message, so emails cannot be probed. Disabled account -> `401 "Account is disabled"`.
+  3. A JWT access token is signed (HS256, subject = email, no role inside).
+  4. A new refresh-token **family** starts: 32 random bytes, only the SHA-256 hash is stored.
+- **Concurrency:** two logins create two independent families (two sessions), which is fine.
+- **Failure:** DB down -> `500`; Redis down -> login still works (`RedisOutageIntegrationTest`).
+- **Security:** brute force is slowed by the 10/min credential budget; roles are re-read from the DB on every request.
+
+#### `POST /api/auth/refresh`
+- **Who:** Public (the refresh token is the credential). Not in the stricter credential budget (general 60/min).
+- **Request:** `{"refreshToken":"<raw token>"}`  **Response `200`:** `TokenRefreshResponse` `{accessToken, refreshToken}` with a NEW refresh token.
+- **Flow:** `AuthController.refreshToken()` -> `AuthServiceImpl.refresh()` -> `RefreshTokenServiceImpl.rotateRefreshToken()` -> `RefreshTokenRepository.findByTokenForUpdate()` / `revokeFamily()` / `save()`
+  1. Hash the presented token and load the row **with a row lock** (`SELECT ... FOR UPDATE`).
+  2. Not found -> `401`.
+  3. Already revoked with reason `ROTATED` -> this is a **replay** (someone copied an old token): revoke every token in the family (`REUSE_DETECTED`) -> `401`. The real user's newest token dies too, so the thief's copy is useless.
+  4. Revoked for another reason (logout) or expired -> `401`.
+  5. Otherwise issue a new token in the same family and mark the old one `ROTATED` with `replaced_by_token`.
+  6. If the account was disabled in the meantime, revoke all its tokens -> `401`.
+  7. Sign a new access token.
+- **Duplicates / concurrency:** two refreshes with the same token are serialised by the row lock: the first rotates, the second sees `ROTATED` and is treated as a replay (`concurrentRefreshWithSameToken_onlyOneWins`). Strict on purpose.
+- **Transaction:** `rotateRefreshToken` uses `@Transactional(noRollbackFor = AuthenticationException.class)`. Without it, throwing the `401` would roll back the family revocation and a stolen family would stay alive. For the same reason `AuthServiceImpl.refresh()` is deliberately **not** `@Transactional` (an outer transaction would roll the revocation back).
+- **Security:** only hashes are stored (`refreshTokens_areStoredHashed`); reuse revokes one family, not every device (`reuseInOneFamily_doesNotLogOutOtherDevices`).
+
+#### `POST /api/auth/logout`
+- **Who:** Public; body optional. Audited as `USER_LOGOUT`.
+- **Request:** `{"refreshToken":"<raw token>"}`  **Response `200`:** always `"Session ended"`.
+- **Flow:** `AuthController.logout()` -> `AuthServiceImpl.logout()` -> `RefreshTokenServiceImpl.logout()` -> `RefreshTokenRepository.findByToken()` + `revokeFamily()` (reason `LOGOUT`)
+- **Idempotency:** calling it twice, or with an unknown token, still answers `200` (`logout_revokesFamily_andIsIdempotent`), so it cannot be used to test which tokens exist.
+- **Limit:** the access token stays valid until it expires (at most 15 minutes), the stateless JWT trade-off.
+
+#### `POST /api/auth/logout-all`
+- **Who:** Signed in (`@PreAuthorize("isAuthenticated()")`). Audited as `USER_LOGOUT_ALL`.
+- **Response `200`:** `"N session token(s) revoked"`.
+- **Flow:** `AuthController.logoutAll()` -> `AuthServiceImpl.logoutAll()` -> `RefreshTokenServiceImpl.revokeUserTokens()` -> `RefreshTokenRepository.revokeAllByUserId()` (one bulk UPDATE)
+- **Use case:** lost phone or password change: every device must log in again.
+
+### 5.2 Catalog: `BookController` -> `BookServiceImpl`
+
+#### `GET /api/books`
+- **Who:** Public. **Query:** `page=0`, `size=12`, `sortBy=title|author|category|price|rating|sales|views|created`, `sortDirection=asc|desc`.
+- **Response `200`:** page of `BookResponse` (`id, title, author, category, price, free, published, averageRating, viewCount, totalSales, ...`).
+- **Flow:** `BookController.getAllBooks()` -> `BookServiceImpl.getAllBooks()` (`@Cacheable("bookCatalog")`) -> `BookRepository.findByDeletedAtIsNullAndPublishedTrue()`
+  1. Cache key = `page:size:sortBy:sortDirection`. A hit is served from Redis with no SQL.
+  2. On a miss, query published, non-deleted books. `resolveSortField()` maps the public sort name to a field; unknown names fall back to `title`, so callers cannot sort by arbitrary columns.
+- **Caching:** TTL 5 minutes (`app.cache.books-ttl`). Every book write evicts the whole cache (`allEntries = true`), so a deleted or unpublished book disappears on the next read (`unpublish_evictsCatalog_soBookDisappearsImmediately`). Counters such as `viewCount` in a cached page can be up to one TTL old.
+- **Failure:** Redis down -> `CacheConfig.LoggingCacheErrorHandler` logs it and the query goes to PostgreSQL (`catalogStillServed_fromDatabase_whenRedisIsDown`).
+
+#### `GET /api/books/search?keyword=spring`
+- **Who:** Public. **Query:** `keyword`, `page`, `size`.
+- **Flow:** `BookController.searchBooks()` -> `BookServiceImpl.searchBooks()` -> `BookRepository.searchBooks()`
+  1. Blank keyword -> same result as `GET /api/books` sorted by title.
+  2. Otherwise case-insensitive `LIKE %keyword%` over title, author, category, ISBN and tags, **published and non-deleted only** (`searchBooks_ShouldNotReturnUnpublishedDrafts`).
+- **Not cached** (keywords are too varied). **Performance limit:** a leading-wildcard `LIKE` cannot use a normal index; PostgreSQL full-text search or `pg_trgm` would be the next step.
+
+#### `GET /api/books/{id}`
+- **Who:** Public; a token is optional (owners and admins with a token can see drafts).
+- **Flow:** `BookController.getBookById()` -> `BookServiceImpl.getBookById()` -> `BookRepository.findByIdAndDeletedAtIsNull()` + `incrementViewCount()`
+  1. Not found or soft-deleted -> `404`.
+  2. Draft and the caller is not admin or owner (`canSeeDraft()`) -> `404`, not `403`, so the existence of an unreleased title is not revealed.
+  3. `view_count` is incremented with an atomic SQL update.
+- **Concurrency:** many readers opening the same book are all counted (no lost update). `@DynamicUpdate` on `Book` makes sure a later save of the same book (for example a new average rating) does not overwrite the counter with an old value (`BookCounterLostUpdateIntegrationTest`).
+- **Transaction:** `@Transactional` (read and counter update together).
+
+#### `GET /api/books/{id}/access-url`
+- **Who:** Signed in. **Response `200`:** `data` = pre-signed S3 URL, valid 60 minutes.
+- **Flow:** `BookController.getPresignedAccessUrl()` -> `BookServiceImpl.getPresignedAccessUrl()` -> `isEntitled()` -> `OrderRepository.hasPaidFor()` / `UserSubscriptionRepository.findByUserIdAndStatus()` -> `AwsS3Service.generatePresignedUrl()`
+  1. The book must exist.
+  2. `isEntitled()` checks, cheapest first: free book -> admin -> owner -> a **PAID** order containing the book -> an ACTIVE subscription whose end date is still in the future.
+  3. Not entitled -> `ForbiddenException` -> `403`. No file attached -> `404`.
+- **Security:** the URL itself is the credential, so it is short lived and only issued after the entitlement check (`ContentAccessIntegrationTest`: reader without purchase `403`, pending order not enough, buyer / owner / admin allowed, anonymous `401`). The subscription end date is checked even if the nightly expiry job has not run yet (`activeSubscriber_canReadPaidBook_butLapsedOneCannot`).
+- **Transaction:** `@Transactional(readOnly = true)`.
+
+#### `POST /api/books`
+- **Who:** Vendor/Admin. Audited as `BOOK_CREATE`. **Response `201`.**
+- **Request:** `BookRequest` `{"title":"Clean Java","author":"A. Writer","category":"Technology","isbn":"978-1","price":299,"free":false,"published":false,"description":"..."}`
+- **Flow:** `BookController.addBook()` -> `BookServiceImpl.addBook()` -> `checkDuplicateIsbn()` -> `assignOwner()` -> `BookRepository.save()`; `@CacheEvict(bookCatalog)`
+  1. Validation: title, author, category required; copies >= 0.
+  2. ISBN already used -> `DuplicateResourceException` -> `409`.
+  3. `assignOwner()` sets `uploaded_by_user_id` and, for a vendor, links the book to their vendor profile (this is what later allows the vendor to edit it).
+- **Duplicates:** the ISBN check is application level only; `books.isbn` has no `UNIQUE` constraint (see [known limits](#8-not-implemented--known-limits)).
+- **Caching:** evicts the catalog so the new book shows up at once (if published).
+
+#### `PUT /api/books/{id}`
+- **Who:** Vendor (own books only) / Admin (any). Audited as `BOOK_UPDATE`.
+- **Flow:** `BookController.updateBook()` -> `BookServiceImpl.updateBook()` -> `findBookOrThrow()` -> `assertCanModify()` -> `checkDuplicateIsbn(isbn, id)` -> `save()`; `@CacheEvict`
+- **Security (ownership):** the URL rule only says "vendors may PUT books". `assertCanModify()` adds "only your own": the caller must be admin, the uploader, or the user behind the book's vendor profile. Otherwise `403`, and the audit aspect records a `FAILURE` row with the actor and book id (`otherVendor_cannotUpdate_publishOrUnpublish_isForbidden`, `forbiddenAttempt_isAuditedAsFailure`). Reader -> `403`, anonymous -> `401`, unknown id -> `404`.
+- **Concurrency:** last write wins (no `@Version`); acceptable because a book has one owner editing it.
+- **Transaction:** one `@Transactional`; an exception leaves the row unchanged.
+
+#### `PATCH /api/books/{id}/publish` and `PATCH /api/books/{id}/unpublish`
+- **Who:** Vendor (own) / Admin. Audited as `BOOK_PUBLISH` / `BOOK_UNPUBLISH`.
+- **Flow:** `BookController.publishBook()` / `unpublishBook()` -> `BookServiceImpl.publishBook()` / `unpublishBook()` -> `assertCanModify()` -> set `published` and `status` (`PUBLISHED` / `DRAFT`) -> `save()`; `@CacheEvict`
+- **Idempotency:** publishing an already published book sets the same values again, so it is safe to retry.
+- **Caching:** eviction makes an unpublished book vanish from the public list at once.
+
+#### `DELETE /api/books/{id}`
+- **Who:** Admin only. Vendors cannot delete, not even their own books (`vendor_cannotDeleteEvenOwnBook_onlyAdminDeletes`). Audited as `BOOK_DELETE`.
+- **Flow:** `BookController.deleteBook()` -> `BookServiceImpl.deleteBook()` -> set `deleted_at`, `published = false`, `status = DELETED` -> `save()`; `@CacheEvict`
+- **Why soft delete:** orders, commissions and reviews reference the book; a hard delete would break history or fail on foreign keys. Every catalog query filters `deleted_at IS NULL`.
+- **Idempotency:** deleting again gives `404` (the book is already hidden).
+
+#### `POST /api/books/upload` (multipart)
+- **Who:** Vendor/Admin. **Parts:** `metadata` (BookRequest JSON), `file`. **Response `201`.**
+- **Flow:** `BookController.uploadContent()` -> `BookServiceImpl.uploadPartnerContent()` -> `checkDuplicateIsbn()` -> `FileStorageService.store()` (`S3FileStorageService`, `@Primary`) -> `BookRepository.save()`; `@CacheEvict`
+  1. The ISBN is checked **before** the file is stored, so a duplicate does not leave an orphan upload.
+  2. The file goes to S3 under `books/<uuid>.<ext>` (only logged in mock mode).
+- **Failure:** S3 error -> `RuntimeException` -> `500`. The DB transaction rolls back, but an object already uploaded to S3 is not deleted (no compensation). Oversized file -> `413`.
+
+#### `POST /api/books/upload/zip` (multipart)
+- **Who:** Vendor/Admin. **Part:** `file` = a `.zip` with `metadata.json`, a cover image and a book file (pdf / epub / mobi / txt).
+- **Flow:** `BookController.uploadZipBundle()` -> `BookServiceImpl.uploadZipBundle()` -> `ZipProcessingServiceImpl.processZipFile()` -> `AwsS3Service.uploadFile()` -> `BookRepository.save()`; `@CacheEvict`
+  1. Not a `.zip`, or empty -> `400`.
+  2. Each entry is extracted to a temp folder. **Zip Slip guard:** an entry such as `../../etc/passwd` that resolves outside the temp folder is refused.
+  3. Cover and book file are uploaded to S3; `metadata.json` fills title, author, category, ISBN and price, with defaults (a bad price is ignored and logged).
+  4. The temp folder is always deleted in `finally`.
+  5. The book is created as **published**.
+- **Failure:** a corrupt archive or a Zip Slip attempt ends as `500` with the generic error message.
+
+### 5.3 Reviews, favourites, reading history, recommendations: `LibraryEngagementController` -> `LibraryEngagementServiceImpl`
+
+#### `POST /api/books/{bookId}/reviews`
+- **Who:** Signed in. **Request:** `{"rating":5,"comment":"Great"}`. **Response `201`.**
+- **Flow:** `LibraryEngagementController.addReview()` -> `LibraryEngagementServiceImpl.addReview()` -> `ReviewRepository.findByUserIdAndBookId()` -> `save()` -> `updateBookAverageRating()` (`ReviewRepository.getAverageRatingByBookId()` = SQL `AVG`, then `BookRepository.save()`)
+  1. Rating must be 1-5 (Bean Validation and a DB `CHECK`).
+  2. If this user already reviewed this book, the existing review is **updated** (upsert); otherwise a new one is inserted.
+  3. The book's average is recomputed from all moderated reviews.
+- **Duplicates / concurrency:** a double click sent twice at the same moment can pass the "already reviewed?" check twice; `UNIQUE(user_id, book_id)` (V3) rejects the second insert -> `409`. Proven by `parallelReviewPosts_leaveExactlyOneReview_andNoServerErrors` (6 parallel posts -> exactly one row, only `201` / `409`).
+- **Transaction:** the review and the average rating commit together.
+
+#### `GET /api/books/{bookId}/reviews`
+- **Who:** Public. Page of moderated reviews. **Flow:** `LibraryEngagementServiceImpl.getBookReviews()` -> `ReviewRepository.findByBookIdAndModeratedTrue()` (uses `idx_reviews_book`).
+
+#### `GET /api/users/me/reviews`
+- **Who:** Signed in. The caller's own reviews. **Flow:** `getMyReviews()` -> `ReviewRepository.findByUserId()`. The user comes from the token, never from the URL, so nobody can list another user's reviews.
+
+#### `DELETE /api/reviews/{reviewId}`
+- **Who:** Signed in, **own review only**.
+- **Flow:** `LibraryEngagementController.deleteReview()` -> `LibraryEngagementServiceImpl.deleteReview()` -> `ReviewRepository.findById()` -> ownership check -> `delete()` -> `updateBookAverageRating()`
+- **Security:** someone else's review -> `ForbiddenException` -> `403`; unknown id -> `404`.
+- **Limit:** when the last review is deleted, `AVG` returns null and the old average stays on the book.
+
+#### `POST /api/books/{bookId}/favorite`
+- **Who:** Signed in. **Response `200`.**
+- **Flow:** `addFavorite()` -> `FavoriteRepository.existsByUserIdAndBookId()` -> `save()`
+- **Idempotency:** favouriting twice keeps one row and still answers `200`. If two requests race, `uk_user_book_favorite` rejects the second insert -> `409`.
+
+#### `DELETE /api/books/{bookId}/favorite`
+- **Who:** Signed in. **Flow:** `removeFavorite()` -> `FavoriteRepository.deleteByUserIdAndBookId()`. Idempotent: removing a book that is not a favourite is a no-op `200`.
+
+#### `GET /api/users/me/favorites`
+- **Who:** Signed in. Page of the caller's favourite books. **Flow:** `getMyFavorites()` -> `FavoriteRepository.findByUserId()`.
+
+#### `GET /api/books/{bookId}/favorite/status`
+- **Who:** Signed in. `data` = `true` / `false`. **Flow:** `isFavorite()` -> `FavoriteRepository.existsByUserIdAndBookId()`.
+
+#### `POST /api/books/{bookId}/progress?lastPage=42&progress=35.5`
+- **Who:** Signed in. `SecurityConfig` has an explicit rule for it; before that rule existed, the broader "POST /api/books/** is Vendor/Admin" rule gave readers `403`.
+- **Flow:** `LibraryEngagementController.updateProgress()` -> `LibraryEngagementServiceImpl.updateReadingProgress()` -> `ReadingHistoryRepository.findByUserIdAndBookId()` -> `save()`; first time only: `BookRepository.incrementViewCount()`
+  1. Existing row for (user, book) -> update page, percentage and `last_read_at`; otherwise insert one.
+  2. First time reading -> the book view is counted with the atomic increment.
+- **Duplicates / concurrency:** `uk_user_book_history` guarantees one row per user and book; a race on the very first save gives `409` to the loser. The view increment is atomic (`firstReadingProgress_countsAView_atomically`).
+- **Idempotency:** sending the same progress twice leaves the same state.
+
+#### `GET /api/users/me/reading-history`
+- **Who:** Signed in. Page ordered by `last_read_at` newest first. **Flow:** `getMyReadingHistory()` -> `ReadingHistoryRepository.findByUserIdOrderByLastReadAtDesc()`.
+
+#### `GET /api/books/recommendations?limit=10`
+- **Who:** Signed in (`@PreAuthorize`; anonymous -> `401`).
+- **Flow:** `LibraryEngagementServiceImpl.getRecommendations()` -> `ReadingHistoryRepository.findReadCategoriesByUserId()` -> `BookRepository.findRecommendedByCategory()` or `findPopularBooks()`
+  1. Take the first category the user has read.
+  2. Return the best-rated published books in it.
+  3. No history, or nothing found -> best sellers.
+- **Honest scope:** a simple content-based rule, not machine learning.
+
+### 5.4 OTP: `OtpController` -> `OtpServiceImpl`
+
+#### `POST /api/otps/send`
+- **Who:** Signed in. Rate limit 10/min per IP. **Request:** `{"target":"asha@example.com","type":"REGISTRATION","channel":"EMAIL"}`
+- **Flow:** `OtpController.sendOtp()` -> `AppUserRepository.findByEmail()` -> `OtpServiceImpl.generateAndSendOtp()` -> `OtpRepository.countRecentOtps()`, `findValidOtps()`, `save()` -> `AwsNotificationService.sendEmail()` / `sendSms()`
+  1. More than 5 codes for this target in the last hour -> `401 "Too many OTP requests"` (a per-target limit on top of the per-IP limit).
+  2. Older unused codes for the same target and type are marked used, so only the newest code works (`requestingANewCode_invalidatesThePreviousOne`).
+  3. A 6-digit code from `SecureRandom`, valid 5 minutes, sent by SES / SNS (or logged in mock mode).
+- **Failure:** SES / SNS errors are caught and logged; the request still succeeds (the user can resend).
+
+#### `POST /api/otps/verify`
+- **Who:** Signed in. **Request:** `{"target":"...","type":"REGISTRATION","code":"123456"}`
+- **Flow:** `OtpController.verifyOtp()` -> `OtpServiceImpl.verifyOtp()` -> `OtpRepository.findValidOtps()` -> `save()`
+  1. No valid code -> `401`.
+  2. Already 3 attempts -> the code is burned -> `401`.
+  3. The attempt counter goes up by one.
+  4. Constant-time compare (`MessageDigest.isEqual`).
+  5. Wrong -> `401 "N attempt(s) remaining"`.
+  6. Right -> the code is marked used (single use).
+- **Transaction:** `@Transactional(noRollbackFor = AuthenticationException.class)`: the attempt counter must be saved even though we throw `401`; otherwise it would roll back and allow unlimited guessing (`wrongGuesses_areCounted_andLockTheCodeAfterThree`).
+- **Concurrency limit:** the OTP row is not locked, so two guesses sent at exactly the same moment can both read the same old counter (see known limits).
+
+#### `POST /api/otps/resend`
+- Same as send (`OtpServiceImpl.resendOtp()` calls `generateAndSendOtp()`), with the same limits.
+
+### 5.5 Payments: `PaymentController` -> `PaymentServiceImpl`
+
+#### `POST /api/payments/checkout`
+- **Who:** Signed in. Audited as `PAYMENT_CHECKOUT`. **Response `201`.**
+- **Request:** `{"bookIds":[3,5],"paymentGateway":"MOCK"}`
+- **Response:** `PaymentResponse` `{id, orderId, orderNumber, paymentGateway, transactionId, amount, currency:"INR", status}`
+- **Flow:** `PaymentController.checkout()` -> `PaymentServiceImpl.initiateCheckout()` -> `loadPurchasableBooks()` -> `resolveGateway()` -> `createOrderWithItems()` -> `CommissionServiceImpl.calculateAndRecordCommission()` -> (MOCK) `completeMockPayment()` -> `PaymentRepository.save()`; tables `orders`, `order_items`, `commissions`, `payments`, `books`
+  1. Duplicate ids in the request are removed, so a book cannot be charged twice in one order.
+  2. Every book must exist, be published and not deleted, otherwise `404`.
+  3. The gateway defaults to MOCK; MOCK is refused (`400`) when `PAYMENT_MOCK_ENABLED=false`.
+  4. The order (PENDING) and one item per book are saved; the items are flushed so they have ids.
+  5. For each item the commission is computed with `BigDecimal` (platform = price x rate / 100, HALF_UP to 2 decimals; vendor = price - platform; a book with no vendor gives the platform 100%) and a `commissions` row is written.
+  6. MOCK: payment SUCCESS, order PAID, `total_sales` incremented atomically per book, receipt email. Real gateways: the payment stays PENDING until the webhook.
+- **Transaction:** the whole checkout is **one** `@Transactional`. If anything fails, order, items, commissions and payment all roll back: no half-created orders.
+- **Duplicates / idempotency:** checkout itself has no idempotency key, so pressing "Buy" twice creates two orders (see known limits). The webhook side is idempotent.
+- **Concurrency:** two buyers of the same book at once -> both sales are counted (`UPDATE ... total_sales + 1`).
+
+#### `POST /api/payments/webhook/{gateway}`
+- **Who:** Public at the URL level (gateways cannot send a JWT); trusted **only** through the HMAC signature. Never rate limited.
+- **Header:** `X-Webhook-Signature: sha256=<hex>` or `t=<epochSeconds>,v1=<hex>`.
+- **Body:** `{"transactionId":"TXN-...","status":"SUCCESS"}` (or `FAILED`), or a bare transaction id (treated as SUCCESS) for MOCK.
+- **Flow:** `PaymentController.handleWebhook()` -> `PaymentServiceImpl.handleWebhook()` -> `verifyWebhookSignature()` -> `parseWebhook()` -> `PaymentRepository.findByTransactionIdForUpdate()` -> `markPaymentFailed()` / `markPaymentSucceeded()` -> `BookRepository.incrementTotalSales()`
+  1. **Signature first:** HMAC-SHA256 of the raw body with the gateway's secret. A gateway with no secret configured is rejected (fail closed). The comparison is constant time. The `t=` form signs `"<t>.<body>"` and rejects timestamps more than 5 minutes off (replay window). Any failure -> `401`.
+  2. Malformed JSON or unknown status -> `400`; unknown transaction -> `404`; webhook from a different gateway than the payment's -> `400`.
+  3. **Lock** the payment row (`SELECT ... FOR UPDATE`).
+  4. Payment already SUCCESS -> return `200` and change nothing.
+  5. FAILED event -> payment and order FAILED.
+  6. SUCCESS event -> payment SUCCESS, order PAID, sales counted, confirmation email.
+- **Duplicates / idempotency:** gateways retry webhooks. SUCCESS is a terminal state, so a repeated SUCCESS or a late FAILED is a harmless `200` (`duplicateDeliveries_creditTheOrderOnce`, `lateFailedEvent_doesNotUndoSuccess`). We answer `200` rather than `409` so the gateway stops retrying.
+- **Concurrency:** six identical deliveries fired at once: the row lock makes them run one by one; the first credits the order, the other five see SUCCESS (`concurrentDuplicateDeliveries_creditTheOrderOnce`).
+- **Why a lock and not a "processed events" table:** the payment row already is the idempotency record. An event table keyed by the gateway's event id would be better once one payment can receive many event types (refunds, disputes).
+- **Transaction:** one `@Transactional`; the lock is held until commit.
+
+#### `GET /api/payments/me`
+- **Who:** Signed in. Page of the caller's payments. **Flow:** `PaymentServiceImpl.getUserPayments()` -> `PaymentRepository.findByUserId()`. The user comes from the token only.
+
+### 5.6 Subscriptions: `SubscriptionController` -> `SubscriptionServiceImpl`
+
+#### `GET /api/subscriptions/plans`
+- **Who:** Signed in. There is no public URL rule for it, so `anyRequest().authenticated()` applies.
+- **Flow:** `SubscriptionServiceImpl.getActivePlans()` (`@Cacheable("subscriptionPlans")`, TTL 10 minutes) -> `SubscriptionPlanRepository.findByActiveTrue()`
+- **Caching:** proven by `plans_areCachedInRedis_andEvictedWhenAdminAddsAPlan` (a row inserted behind the service stays invisible until an admin write evicts the cache).
+
+#### `POST /api/subscriptions/plans`
+- **Who:** Admin. **Request:** `{"name":"Yearly","planType":"YEARLY","price":1999,"durationDays":365,"maxDownloadsPerMonth":50}`. **Response `201`.**
+- **Flow:** `SubscriptionServiceImpl.createPlan()` -> `SubscriptionPlanRepository.save()`; `@CacheEvict(subscriptionPlans, allEntries = true)` so the plan shows up at once.
+
+#### `POST /api/subscriptions/subscribe/{planId}`
+- **Who:** Signed in. **Response `201`:** `UserSubscriptionResponse` `{plan, status:"ACTIVE", startDate, endDate}`.
+- **Flow:** `SubscriptionController.subscribe()` -> `SubscriptionServiceImpl.subscribeUser()` -> `SubscriptionPlanRepository.findById()` -> `UserSubscriptionRepository.findByUserIdAndStatus("ACTIVE")` -> `saveAndFlush()` (old one CANCELLED) -> `save()` (new one ACTIVE) -> email
+  1. Unknown plan -> `404`. Paid plan while the mock gateway is off -> `400` (paid plans cannot be self-granted in production).
+  2. The current ACTIVE subscription, if any, is cancelled; then the new one is inserted with end date = now + plan duration.
+- **Duplicates / concurrency:** `uk_one_active_subscription_per_user` (partial unique index, V3) allows only one ACTIVE row per user. Two parallel subscribe calls -> exactly one ACTIVE, the loser gets `409` (`parallelSubscribeCalls_leaveExactlyOneActiveSubscription`).
+- **Why `saveAndFlush`:** Hibernate would otherwise send the INSERT of the new row before the pending UPDATE of the old row, and the unique index would see two ACTIVE rows (`resubscribing_cancelsTheOldSubscription_insteadOfHittingTheUniqueIndex` fails without it).
+- **Transaction:** cancel and insert commit together, or neither does.
+
+#### `GET /api/subscriptions/me`
+- **Who:** Signed in. The ACTIVE subscription, else the most recent one, else `data: null` with `"No active subscription found"`.
+- **Flow:** `SubscriptionServiceImpl.getCurrentSubscription()` -> `findByUserIdAndStatus()` / `findByUserIdOrderByCreatedAtDesc()`.
+- **Background job:** `SubscriptionExpiryScheduler` runs at midnight and calls `processExpiredSubscriptions()` (ACTIVE with end date passed -> EXPIRED, plus an email). Entitlement checks never rely on the job alone; they also check the end date.
+
+### 5.7 Vendors: `VendorController` -> `VendorServiceImpl`
+
+#### `POST /api/vendors/apply`
+- **Who:** Signed in. Audited as `VENDOR_APPLY`. **Request:** `{"storeName":"Asha Books","bio":"..."}`. **Response `201`** (status PENDING).
+- **Flow:** `VendorServiceImpl.applyForVendor()` -> `VendorProfileRepository.existsByUserId()` -> `save()`
+- **Duplicates:** a second application -> `409` (`applyingTwice_is409`); if two race, `UNIQUE(vendor_profiles.user_id)` rejects the second -> `409`.
+
+#### `GET /api/vendors/me`
+- **Who:** Signed in. The caller's vendor profile (any status), or `404`. **Flow:** `getVendorProfile()` -> `VendorProfileRepository.findByUserEmail()`.
+
+#### `GET /api/vendors/pending`
+- **Who:** Admin. Page of PENDING applications, oldest first. **Flow:** `getPendingApplications()` -> `VendorProfileRepository.findByStatus("PENDING")`. Non-admin -> `403` (`nonAdmin_cannotListOrApprove_403_notServerError`).
+
+#### `PUT /api/vendors/{id}/approve`
+- **Who:** Admin. Audited as `VENDOR_APPROVE`. **Body (optional):** `{"commissionRate":12.5}`.
+- **Flow:** `VendorServiceImpl.approveVendor()` -> `VendorProfileRepository.findById()` -> validate the rate -> status APPROVED -> user role becomes `ROLE_VENDOR` (`AppUserRepository.save()`) -> email
+- **Validation:** a rate outside 0-100 -> `400` (`commissionRateOutsideZeroToHundred_isRejected`).
+- **Security:** the new role works on the user's next request with the same token, because roles are read from the DB on every request (`fullOnboarding_flow`).
+- **Transaction:** profile and role change commit together. **Idempotency:** approving twice sets the same state again.
+
+#### `PUT /api/vendors/{id}/reject`
+- **Who:** Admin. Audited as `VENDOR_REJECT`. **Body (optional):** `{"rejectionReason":"..."}`.
+- **Flow:** `VendorServiceImpl.rejectVendor()` -> status REJECTED -> email with the reason. The reason itself is not stored; there is no column for it.
+
+#### `GET /api/vendors/me/books`
+- **Who:** Vendor. The vendor's non-deleted books, drafts included. **Flow:** `getVendorBooks()` -> `BookRepository.findByVendorProfileUserEmailAndDeletedAtIsNull()`.
+
+#### `GET /api/vendors/me/commissions`
+- **Who:** Vendor. Earnings per sold item. **Flow:** `getVendorCommissions()` -> `CommissionRepository.findByVendorProfileUserEmail()`. The data is scoped by the email in the token, so a vendor only sees their own money.
+
+### 5.8 Admin tools
+
+#### `GET /api/admin/audit-logs`, `GET /api/admin/audit-logs/by-user?username=`, `GET /api/admin/audit-logs/by-action?action=`
+- **Who:** Admin (URL rule `/api/admin/**` and `@PreAuthorize`).
+- **Flow:** `AuditLogController.getLogs()` / `getByUser()` / `getByAction()` -> `AuditLogRepository.findAllByOrderByCreatedAtDesc()` / `findByUsernameOrderByCreatedAtDesc()` / `findByActionOrderByCreatedAtDesc()`. Read-only, newest first, paged (default size 20).
+
+#### `POST /api/admin/ai/ask`
+- **Who:** Admin. **Request:** `{"prompt":"Summarise..."}` (at most 500 characters). **Response:** `{answer}`.
+- **Flow:** `AiController.ask()` -> `AiServiceImpl.ask()` -> Spring AI `ChatClient` -> Gemini.
+- **Why `@Lazy`:** without an API key there is no `ChatModel` bean; `@Lazy` lets the app start anyway and builds the AI service on first use.
+- **Failure:** a model error, or no key configured -> `500` with the generic message. Tests replace `AiService` with a mock (`AiControllerTest`: admin `200`, user `403`, anonymous `401`).
+- **Limits:** admin only and 500-character prompts keep cost and abuse down; there is no per-user token quota.
+
+### 5.9 Files and health
+
+#### `GET /api/files/{fileName}`
+- **Who:** Public. Serves a file stored by `LocalFileStorageService`.
+- **Flow:** `FileController.getFile()` -> resolve inside the storage folder -> `UrlResource`.
+- **Security:** path traversal guard: the normalised path must stay inside the storage folder and be a regular file, otherwise `404` (`fileEndpoint_doesNotServeOutsideStorageFolder`). Paid content is not served here; it goes through pre-signed S3 URLs.
+
+#### `GET /api/health`
+- **Who:** Public. Never rate limited.
+- **Flow:** `HealthController.health()` -> `SELECT 1` on PostgreSQL, `PING` on Redis.
+- **Result:** DB down -> `503 "Database unavailable"`; Redis down -> `200 "Degraded: Redis unavailable, running without cache"` (Redis is optional); all good -> `200 "All systems operational"`.
+
+---
+
+## 6. Cross-cutting concerns
+
+### 6.1 Security flow
+1. `RateLimitFilter` (`429` if over budget)
+2. `JwtAuthenticationFilter` (sets the user, or leaves the request anonymous)
+3. URL rules in `SecurityConfig.securityFilterChain()`
+4. `@PreAuthorize` on the controller method
+5. Object-level checks in services (`assertCanModify`, review ownership, entitlement)
+
+- **401 vs 403:** 401 = we do not know who you are (no, invalid, expired or forged token; disabled or deleted account), written by the authentication entry point. 403 = we know you, but you may not do this, written by the access-denied handler or thrown as `ForbiddenException`. `GlobalExceptionHandler` re-throws `AccessDeniedException` from `@PreAuthorize` so Spring Security can choose 401 for anonymous and 403 for signed-in callers.
+- **Tokens:** access JWT 15 minutes (HS256, subject = email, no role inside). Refresh token = random 256 bits, stored as SHA-256, rotated on every use, family revoked on reuse. Expired refresh tokens are purged nightly (`RefreshTokenServiceImpl.purgeExpired`, 03:30).
+- **Passwords:** BCrypt. **CORS:** explicit origin allow-list (`APP_CORS_ALLOWED_ORIGINS`) with credentials, no wildcard. **CSRF:** disabled because the API is stateless and no cookie carries authentication.
+
+### 6.2 Error handling
+`GlobalExceptionHandler` maps: `ResourceNotFoundException` 404, `DuplicateResourceException` 409,
+`AuthenticationException` / `BadCredentialsException` / `DisabledException` 401, `ForbiddenException` 403,
+`IllegalArgumentException` 400, validation errors 400 with a field -> message map, malformed JSON /
+missing parameters / wrong types 400, file too large 413, wrong method 405, unknown path 404,
+`DataIntegrityViolationException` (unique constraint) and `ObjectOptimisticLockingFailureException` 409,
+anything else 500 with a generic message (the stack trace is only logged, never returned).
+
+### 6.3 Caching
+| Cache | Method | Key | TTL | Evicted by |
+|---|---|---|---|---|
+| `bookCatalog` | `BookServiceImpl.getAllBooks` | `page:size:sortBy:sortDirection` | 5 min | every book write (`@CacheEvict(allEntries = true)`) |
+| `subscriptionPlans` | `SubscriptionServiceImpl.getActivePlans` | default | 10 min | `createPlan` |
+
+Redis is the store when `SPRING_CACHE_TYPE=redis` (tests and Docker), otherwise `simple` (in memory).
+The cache **fails open**: `CacheConfig.LoggingCacheErrorHandler` logs Redis errors and the method runs
+against PostgreSQL. Redis timeouts are 500 ms so a dead Redis does not hang requests. There is no
+stampede protection (`sync = true` is not set).
+
+### 6.4 Rate limiting
+`RedisFallbackRateLimiter` uses a fixed one-minute window with key `rl:<api|auth>:<ip>:<minute>` and one
+atomic Lua script (`INCR` + `PEXPIRE`) per request, shared by every backend instance. When Redis is down
+it uses a per-instance Bucket4j bucket with the same budget and skips Redis for 30 seconds, so each
+request does not wait for a timeout. `ClientIpResolver` trusts `X-Forwarded-For` only from private or
+loopback peers (our nginx) and takes the right-most entry, so a client cannot forge its IP to escape the
+limit. `/api/health` and `/api/payments/webhook/**` are never limited.
+
+### 6.5 Logging and audit
+`@Audited` is on: register, login, logout, logout-all, book create / update / delete / publish /
+unpublish, checkout, vendor apply / approve / reject. `AuditAspect` records action, entity, the first
+`@PathVariable` as entity id, the user (or the email claimed in a login / register body), client IP,
+SUCCESS / FAILURE and the error message. It runs at the controller boundary, after the service
+transaction: an audit insert failure is logged and never rolls back the business change, and failed
+calls are still recorded. Security events (token reuse, forbidden edits, rate-limit hits) are logged
+at WARN.
+
+### 6.6 Configuration
+All settings live in `application.properties` and can be overridden with environment variables:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `SPRING_DATASOURCE_URL` / `_USERNAME` / `_PASSWORD` | local PostgreSQL | database |
+| `APP_JWT_SECRET` | development value | HS256 key (32+ bytes); set a real one in production |
+| `APP_JWT_EXPIRATION_MS` / `APP_JWT_REFRESH_EXPIRATION_DAYS` | `900000` / `7` | token lifetimes |
+| `SPRING_CACHE_TYPE`, `REDIS_HOST`, `REDIS_PORT` | `simple`, `localhost`, `6379` | cache and rate limiter |
+| `RATE_LIMIT_ENABLED`, `RATE_LIMIT_RPM`, `RATE_LIMIT_AUTH_RPM` | `true`, `60`, `10` | per-IP budgets |
+| `STRIPE_WEBHOOK_SECRET`, `RAZORPAY_WEBHOOK_SECRET`, `MOCK_WEBHOOK_SECRET` | empty, empty, development value | webhook HMAC secrets (empty = reject) |
+| `PAYMENT_MOCK_ENABLED` | `true` | instant MOCK checkout and self-activated paid plans (demo only) |
+| `AWS_MOCK_ENABLED` | `true` | log instead of calling S3 / SES / SNS |
+| `GOOGLE_GENAI_API_KEY` | empty | enables the admin AI endpoint |
+| `SEED_DEMO_DATA` | `true` | demo accounts with public passwords; disable wherever real users exist |
+| `APP_CORS_ALLOWED_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | browser origins allowed to call the API |
+
+---
+
+## 7. How to run and how to test
+
+### Run locally
 ```powershell
-docker compose up -d postgres redis
+docker compose up -d postgres redis                                # from the repo root
+cd backend; mvn spring-boot:run -Dspring-boot.run.profiles=local   # http://localhost:8000/api/health
+cd frontend; npm install; npm start                                # http://localhost:3000
 ```
+Or everything in Docker: `docker compose up --build`.
 
-Backend (from `backend/`):
-
-```powershell
-mvn spring-boot:run -Dspring-boot.run.profiles=local
-```
-
-Backend URL: `http://localhost:8000` — check `http://localhost:8000/api/health`.
-
-Frontend (from `frontend/`):
-
-```powershell
-npm install
-npm start
-```
-
-Frontend URL: `http://localhost:3000`.
-
-On first run, `DataInitializer` auto-seeds demo accounts and sample books into an empty
-database — safe to run repeatedly, it skips anything that already exists:
+`DataInitializer` seeds demo data into an empty database (it skips what already exists):
 
 | Role | Email | Password |
 |---|---|---|
@@ -202,40 +641,67 @@ database — safe to run repeatedly, it skips anything that already exists:
 | Reader | user@library.com | user123 |
 | Vendor | vendor@library.com | vendor123 |
 
-(Local-only seed data — not real credentials for any live environment. Set `SEED_DEMO_DATA=false` anywhere real users exist.)
+These are local demo accounts only. Set `SEED_DEMO_DATA=false` anywhere real users exist.
 
-## Testing
-
+### Test
 ```bash
 cd backend
-mvn -B verify          # needs Docker: starts PostgreSQL 16 and Redis 7 containers
+mvn -B verify      # needs Docker: Testcontainers starts PostgreSQL 16 and Redis 7
 ```
+96 tests. Integration tests extend `BaseIntegrationTest`: one PostgreSQL and one Redis container per
+run, schema built by the real Flyway migrations and validated by Hibernate, and every test starts from
+truncated tables and an empty Redis. Real engines are used (not H2) because the behaviour under test
+depends on them: `FOR UPDATE`, unique and partial indexes, Lua scripts, TTLs. Coverage report:
+`backend/target/site/jacoco/index.html`.
 
-- Integration tests extend `BaseIntegrationTest`: one PostgreSQL and one Redis container per JVM, schema built by Flyway and validated by Hibernate, every test starts from truncated tables and an empty Redis.
-- What is covered: refresh rotation, replay and the concurrent-refresh race; logout/logout-all; expired/forged/disabled JWTs; 401 vs 403 per role; vendor ownership; webhook signature, timestamp, duplicates and concurrent duplicates; checkout and commissions; content entitlement; cache hit/eviction/TTL; rate limiting on real Redis and with Redis down; the whole app started against an unreachable Redis; OTP lockout; vendor onboarding; audit rows.
-- Coverage report: `backend/target/site/jacoco/index.html`.
-- Traffic-bot tool: `cd tools/traffic-bot && npm ci && npm test`.
+| Test class | What it proves |
+|---|---|
+| `auth/RefreshTokenRotationIntegrationTest` | rotation, reuse revokes the family, concurrent refresh, logout / logout-all, hashed storage |
+| `security/JwtAuthenticationIntegrationTest` | expired / forged / malformed / disabled-account JWT = 401; role read from the DB |
+| `security/AuthSecurityIntegrationTest`, `ai/AiControllerTest` | login 200 / 401; admin routes 401 vs 403 vs 200 |
+| `catalog/BookOwnershipIntegrationTest` | vendors edit only their own books, forbidden attempts audited, only admins delete, drafts hidden |
+| `catalog/BookCatalogIntegrationTest` | public list and search hide drafts |
+| `catalog/CatalogCacheIntegrationTest` | catalog cached in Redis, evicted on write, TTL set |
+| `catalog/ContentAccessIntegrationTest`, `subscription/SubscriptionIntegrationTest` | paid file URL only for buyers / subscribers / owners / admins; path traversal blocked; plan cache |
+| `security/PaymentWebhookIdempotencyIntegrationTest`, `security/PaymentWebhookSecurityIntegrationTest` | signature, timestamp, tampering, duplicate and concurrent duplicate deliveries, checkout + commission |
+| `concurrency/DuplicateProtectionIntegrationTest` | one review per user and book, one ACTIVE subscription; parallel requests leave 1 row and get 409 |
+| `concurrency/BookCounterLostUpdateIntegrationTest` | counters do not lose concurrent increments; readers can save progress |
+| `otp/OtpServiceIntegrationTest` | single use, 3-attempt lock, newest code only, 5 per hour |
+| `ratelimit/RateLimitFilterTest`, `web/ClientIpResolverTest` | 429 + Retry-After, stricter auth budget, health / webhook not limited, spoofed XFF ignored |
+| `ratelimit/RedisFallbackRateLimiterIntegrationTest` | Redis counter shared across instances; fallback still limits when Redis is down |
+| `resilience/RedisOutageIntegrationTest` | the app works with Redis down (catalog, login, health degraded) |
+| `vendor/VendorOnboardingIntegrationTest` | onboarding flow, duplicate application 409, commission rate validation |
+| `engagement/EngagementIntegrationTest` | reviews and favourites basic flow |
 
-## Configuration
+CI (`.github/workflows/ci-cd.yml`) runs `mvn -B verify` (no secrets needed), the frontend build and the
+traffic-bot tests on pushes to `main` / `develop` and on pull requests to `main`. Image build and EC2 deploy run only when started by
+hand on `main`.
 
-| Variable | Default | Purpose |
-|---|---|---|
-| `APP_JWT_SECRET` | dev value | HS256 key (32+ bytes) |
-| `APP_JWT_EXPIRATION_MS` | `900000` | access-token lifetime |
-| `APP_JWT_REFRESH_EXPIRATION_DAYS` | `7` | refresh-token lifetime |
-| `SPRING_CACHE_TYPE` | `simple` | set `redis` to share the cache |
-| `REDIS_HOST` / `REDIS_PORT` | `localhost:6379` | cache + rate limiter |
-| `RATE_LIMIT_RPM` / `RATE_LIMIT_AUTH_RPM` | `60` / `10` | per-IP budgets |
-| `STRIPE_WEBHOOK_SECRET`, `RAZORPAY_WEBHOOK_SECRET`, `MOCK_WEBHOOK_SECRET` | empty / dev | webhook HMAC secrets (empty = reject) |
-| `PAYMENT_MOCK_ENABLED` | `true` | instant MOCK checkout and self-activated paid plans (demo only) |
-| `SEED_DEMO_DATA` | `true` | demo accounts with public passwords - disable for real users |
-| `AWS_MOCK_ENABLED` | `true` | log instead of calling S3/SES/SNS |
+---
 
-## Delivery workflow
+## 8. Not implemented / known limits
 
-`main` is protected: changes land through pull requests. `.github/workflows/ci-cd.yml`:
-
-- on every push/PR: backend `mvn -B verify` (Testcontainers, no secrets), frontend build, traffic-bot tests, dependency audit on pushes;
-- image build/push to GHCR and the EC2 deploy (self-hosted runner) run only when started manually: *Actions -> Run workflow -> deploy = true* on `main`.
-
-More depth on the hard questions: [docs/INTERVIEW-NOTES.md](docs/INTERVIEW-NOTES.md).
+- **No real Stripe / Razorpay checkout.** The MOCK gateway completes payment instantly. Real gateways'
+  webhooks are verified if a secret is set, but creating a checkout session is not implemented.
+- **Checkout has no idempotency key.** Pressing "Buy" twice creates two orders. Fix: an
+  `Idempotency-Key` header stored under a unique constraint.
+- **No optimistic locking (`@Version`).** Concurrent edits of the same book: last write wins.
+- **`books.isbn` is not UNIQUE in the database.** Duplicate ISBNs are blocked by an application check
+  only, so two simultaneous creates with the same new ISBN could both succeed.
+- **OTP verify does not lock the row.** Two guesses at the very same moment may count as one attempt.
+- **Access tokens cannot be revoked before expiry** (15 minutes). A Redis deny-list by token id would
+  fix it.
+- **Emails are sent inside the transaction.** If the commit fails after sending, the user may get a
+  receipt for a rolled-back order (harmless in mock mode; real SES should use an after-commit event).
+- **Uploaded S3 objects are not cleaned up** if the database transaction rolls back afterwards.
+- **Mock S3 mode** (and a failed real presign) returns a placeholder URL
+  `http://localhost:8000/api/files/download?key=...` that does not serve the file.
+- **Commission status stays PENDING:** there is no vendor payout flow. The vendor rejection reason is
+  emailed but not stored.
+- **Search uses `LIKE '%word%'`**, which cannot use an index; fine for a small catalog only.
+- **Rate limiting** is a fixed window (a client can send 2x the limit across a minute boundary), and
+  during a Redis outage each instance enforces its own budget (N instances = N x limit).
+- **Cache stampede** is not handled; **open-in-view** is left at Spring's default.
+- **`authors`, `categories`, `book_files`, `notifications` tables are unused** (planned features).
+- **The AI endpoint** has no per-user quota and no retrieval; it sends the prompt straight to Gemini for
+  admins.
