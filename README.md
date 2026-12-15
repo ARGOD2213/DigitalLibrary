@@ -34,7 +34,7 @@ Short interview Q&A: [docs/INTERVIEW-NOTES.md](docs/INTERVIEW-NOTES.md).
 | AI | Spring AI + Google Gemini (admin only) | `POST /api/admin/ai/ask` |
 | Cloud | AWS S3 (pre-signed URLs), SES (email), SNS (SMS), all mockable | files and notifications |
 | Frontend | React 18, React Router 7, axios 1.22, MUI, nginx | single-page app (see 6.7) |
-| Tests | JUnit 5, MockMvc, Testcontainers (real PostgreSQL + Redis), AssertJ, JaCoCo; Jest (from react-scripts) | 129 backend tests, 7 frontend tests |
+| Tests | JUnit 5, MockMvc, Testcontainers (real PostgreSQL + Redis), AssertJ, JaCoCo; Jest (from react-scripts) | 130 backend tests, 7 frontend tests |
 | Delivery | Docker, docker compose, GitHub Actions | build, test, images |
 
 ---
@@ -366,7 +366,7 @@ token on a protected endpoint gives `401`, and a valid token with the wrong role
   2. Each entry is extracted to a temp folder. **Zip Slip guard:** an entry such as `../../etc/passwd` that resolves outside the temp folder is refused (`catalog/ZipProcessingServiceTest`).
   3. Cover and book file are uploaded to S3; `metadata.json` fills title, author, category, ISBN and price, with defaults (a bad price is ignored and logged).
   4. The temp folder is always deleted in `finally`.
-  5. Both S3 uploads happen inside `uploadZipBundle()`'s transaction, so the same rollback cleanup applies: if the book insert fails, the cover and the book file are deleted from S3.
+  5. Both S3 uploads happen inside `uploadZipBundle()`'s transaction, so the same rollback cleanup applies: if the ISBN from `metadata.json` already exists (checked after the uploads) or the book insert fails, the cover and the book file are deleted from S3 (`zipBundleWithADuplicateIsbn_bothUploadedFilesAreDeleted`).
   6. The book is created as **published**.
 - **Failure:** a corrupt archive or a Zip Slip attempt ends as `500` with the generic error message.
 
@@ -717,7 +717,7 @@ These are local demo accounts only. Set `SEED_DEMO_DATA=false` anywhere real use
 cd backend
 mvn -B verify      # needs Docker: Testcontainers starts PostgreSQL 16 and Redis 7
 ```
-129 tests. Integration tests extend `BaseIntegrationTest`: one PostgreSQL and one Redis container per
+130 tests. Integration tests extend `BaseIntegrationTest`: one PostgreSQL and one Redis container per
 run, schema built by the real Flyway migrations and validated by Hibernate, and every test starts from
 truncated tables and an empty Redis. Real engines are used (not H2) because the behaviour under test
 depends on them: `FOR UPDATE`, unique and partial indexes, Lua scripts, TTLs. Coverage report:
@@ -746,7 +746,7 @@ depends on them: `FOR UPDATE`, unique and partial indexes, Lua scripts, TTLs. Co
 | `resilience/RedisOutageIntegrationTest` | the app works with Redis down (catalog, login, signed-in calls, health degraded) |
 | `vendor/VendorOnboardingIntegrationTest` | onboarding flow, duplicate application 409, commission rate validation |
 | `engagement/EngagementIntegrationTest` | reviews and favourites basic flow |
-| `storage/S3UploadRollbackCleanupIntegrationTest` | real S3 code path with a mocked `S3Client`: book insert fails or the transaction rolls back -> the uploaded object is deleted; commit -> it is kept |
+| `storage/S3UploadRollbackCleanupIntegrationTest` | real S3 code path with a mocked `S3Client`: book insert fails or the transaction rolls back -> the uploaded object is deleted; a ZIP bundle with a duplicate ISBN -> both uploaded files deleted; commit -> it is kept |
 | `notification/EmailAfterCommitIntegrationTest` | checkout rolled back -> no email; committed -> exactly one email; an SES error after commit does not fail the request |
 
 Frontend tests (Jest + jsdom, the runner that ships with `react-scripts`; no extra test library):
