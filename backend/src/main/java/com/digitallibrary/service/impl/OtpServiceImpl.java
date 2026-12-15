@@ -82,7 +82,9 @@ public class OtpServiceImpl implements OtpService {
     @Override
     @Transactional(noRollbackFor = AuthenticationException.class)
     public boolean verifyOtp(String target, String type, String code) {
-        List<Otp> validOtps = otpRepository.findValidOtps(target, type, LocalDateTime.now());
+        // Row lock: parallel guesses for the same code wait here and then see the updated
+        // attempt counter, so nobody gets more than MAX_ATTEMPTS tries by sending in parallel.
+        List<Otp> validOtps = otpRepository.findValidOtpsForUpdate(target, type, LocalDateTime.now());
 
         if (validOtps.isEmpty()) {
             throw new AuthenticationException("OTP has expired or does not exist. Please request a new one.");

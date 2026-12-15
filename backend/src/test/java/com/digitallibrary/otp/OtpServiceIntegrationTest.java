@@ -8,7 +8,12 @@ import com.digitallibrary.service.OtpService;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -51,6 +56,49 @@ class OtpServiceIntegrationTest extends BaseIntegrationTest {
         assertThatThrownBy(() -> otpService.verifyOtp(TARGET, "LOGIN", code))
                 .isInstanceOf(AuthenticationException.class)
                 .hasMessageContaining("Maximum OTP attempts");
+    }
+
+    @Test
+    void parallelWrongGuesses_cannotGetMoreThanThreeTries() throws Exception {
+        otpService.generateAndSendOtp(null, TARGET, "LOGIN", "EMAIL");
+        String code = latest().getCode();
+        String wrong = code.equals("111111") ? "222222" : "111111";
+
+        List<String> messages = guessInParallel(8, wrong);
+
+        // The row lock serialises the guesses: exactly three are checked against the code,
+        // every later one sees the counter at 3 and is refused without a comparison.
+        long checkedGuesses = messages.stream().filter(m -> m.startsWith("Invalid OTP")).count();
+        assertThat(checkedGuesses).isEqualTo(3);
+        assertThat(otpRepository.findAll().get(0).getAttemptCount()).isEqualTo(3);
+    }
+
+    /** Fires the same guess from several threads at once and returns each 401 message. */
+    private List<String> guessInParallel(int threads, String guess) throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        CountDownLatch startSignal = new CountDownLatch(1);
+        try {
+            List<Future<String>> futures = new ArrayList<>();
+            for (int i = 0; i < threads; i++) {
+                futures.add(pool.submit(() -> {
+                    startSignal.await();
+                    try {
+                        otpService.verifyOtp(TARGET, "LOGIN", guess);
+                        return "VERIFIED";
+                    } catch (AuthenticationException e) {
+                        return e.getMessage();
+                    }
+                }));
+            }
+            startSignal.countDown();
+            List<String> messages = new ArrayList<>();
+            for (Future<String> future : futures) {
+                messages.add(future.get());
+            }
+            return messages;
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     @Test
