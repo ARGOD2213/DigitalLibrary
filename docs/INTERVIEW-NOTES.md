@@ -201,9 +201,14 @@ Both pass `checkDuplicateIsbn`; V4's partial unique index
 Partial, because many books have no ISBN. Before V4 the duplicate was saved and every
 later lookup by that ISBN failed with a 500 (`parallelBookCreatesWithTheSameIsbn_leaveExactlyOneBook`).
 
+**Can an attacker get more than three OTP guesses by sending them in parallel?**
+Not any more. Without a lock, eight parallel guesses all read `attempt_count = 0` and
+all were compared. `verifyOtp` now loads the code with `findValidOtpsForUpdate`
+(`SELECT ... FOR UPDATE`), so guesses run one after another and only three are checked
+(`parallelWrongGuesses_cannotGetMoreThanThreeTries`).
+
 **Where is there still a race?**
-Checkout has no idempotency key (double click = two orders), and OTP verify does not
-lock the row. Both are listed in the README's known limits.
+Checkout has no idempotency key (double click = two orders); see the README's known limits.
 
 ## Rate limiting
 
@@ -275,7 +280,7 @@ go to a queue.
 ## Known gaps (honest answers)
 
 - No real Stripe/Razorpay checkout-session creation; MOCK gateway is the demo path.
-- Checkout has no idempotency key; OTP verify does not lock its row; no `@Version` optimistic locking anywhere.
+- Checkout has no idempotency key; no `@Version` optimistic locking anywhere.
 - Access tokens are not individually revocable before expiry.
 - Notification emails are sent inside transactions (fine for the mock, should be
   after-commit with SES).

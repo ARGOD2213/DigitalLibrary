@@ -34,7 +34,7 @@ Short interview Q&A: [docs/INTERVIEW-NOTES.md](docs/INTERVIEW-NOTES.md).
 | AI | Spring AI + Google Gemini (admin only) | `POST /api/admin/ai/ask` |
 | Cloud | AWS S3 (pre-signed URLs), SES (email), SNS (SMS), all mockable | files and notifications |
 | Frontend | React 18, MUI, nginx | single-page app |
-| Tests | JUnit 5, MockMvc, Testcontainers (real PostgreSQL + Redis), AssertJ, JaCoCo | 98 backend tests |
+| Tests | JUnit 5, MockMvc, Testcontainers (real PostgreSQL + Redis), AssertJ, JaCoCo | 99 backend tests |
 | Delivery | Docker, docker compose, GitHub Actions | build, test, images |
 
 ---
@@ -85,7 +85,7 @@ flowchart LR
 - **Services** (`service/impl/`) hold the business rules, the transaction boundaries
   (`@Transactional`), the cache annotations and the locking decisions.
 - **Repositories** (`repository/`) are Spring Data interfaces. The special ones are the row locks
-  (`findByTransactionIdForUpdate`, `findByTokenForUpdate`) and the atomic counters
+  (`findByTransactionIdForUpdate`, `findByTokenForUpdate`, `findValidOtpsForUpdate`) and the atomic counters
   (`incrementViewCount`, `incrementTotalSales`).
 - **AuditAspect** (`audit/`) writes an `audit_logs` row after every `@Audited` controller method, for
   success and for failure.
@@ -190,7 +190,7 @@ as text.
 | Problem | Technique | Where |
 |---|---|---|
 | Two identical inserts at the same moment | `UNIQUE` constraint / partial unique index; the loser gets `DataIntegrityViolationException`, mapped to `409` | `users`, `vendor_profiles`, `favorites`, `reading_history`, `reviews`, `user_subscriptions`, `books.isbn`, `payments.transaction_id` |
-| Two requests changing the same row (money, sessions) | Pessimistic lock `SELECT ... FOR UPDATE` (`@Lock(PESSIMISTIC_WRITE)`) | `PaymentRepository.findByTransactionIdForUpdate`, `RefreshTokenRepository.findByTokenForUpdate` |
+| Two requests changing the same row (money, sessions) | Pessimistic lock `SELECT ... FOR UPDATE` (`@Lock(PESSIMISTIC_WRITE)`) | `PaymentRepository.findByTransactionIdForUpdate`, `RefreshTokenRepository.findByTokenForUpdate`, `OtpRepository.findValidOtpsForUpdate` |
 | Counters incremented by many users at once | Atomic SQL `UPDATE books SET view_count = view_count + 1` (no read-modify-write) | `BookRepository.incrementViewCount`, `incrementTotalSales` |
 | Saving one field of a stale entity overwrites others | `@DynamicUpdate` on `Book`: the UPDATE contains only changed columns | `entity/Book.java` |
 | An exception must not undo a security write | `@Transactional(noRollbackFor = AuthenticationException.class)` | `RefreshTokenServiceImpl.rotateRefreshToken`, `OtpServiceImpl.verifyOtp` |
@@ -424,15 +424,15 @@ token on a protected endpoint gives `401`, and a valid token with the wrong role
 
 #### `POST /api/otps/verify`
 - **Who:** Signed in. **Request:** `{"target":"...","type":"REGISTRATION","code":"123456"}`
-- **Flow:** `OtpController.verifyOtp()` -> `OtpServiceImpl.verifyOtp()` -> `OtpRepository.findValidOtps()` -> `save()`
-  1. No valid code -> `401`.
+- **Flow:** `OtpController.verifyOtp()` -> `OtpServiceImpl.verifyOtp()` -> `OtpRepository.findValidOtpsForUpdate()` -> `save()`
+  1. Load the newest valid code **with a row lock** (`SELECT ... FOR UPDATE`). No valid code -> `401`.
   2. Already 3 attempts -> the code is burned -> `401`.
   3. The attempt counter goes up by one.
   4. Constant-time compare (`MessageDigest.isEqual`).
   5. Wrong -> `401 "N attempt(s) remaining"`.
   6. Right -> the code is marked used (single use).
 - **Transaction:** `@Transactional(noRollbackFor = AuthenticationException.class)`: the attempt counter must be saved even though we throw `401`; otherwise it would roll back and allow unlimited guessing (`wrongGuesses_areCounted_andLockTheCodeAfterThree`).
-- **Concurrency limit:** the OTP row is not locked, so two guesses sent at exactly the same moment can both read the same old counter (see known limits).
+- **Concurrency:** without the lock, eight guesses sent in parallel all read `attempt_count = 0` and all got compared, so an attacker had eight tries instead of three. With the lock they run one after another: three are checked, the rest see the counter at 3 and are refused (`parallelWrongGuesses_cannotGetMoreThanThreeTries`).
 
 #### `POST /api/otps/resend`
 - Same as send (`OtpServiceImpl.resendOtp()` calls `generateAndSendOtp()`), with the same limits.
@@ -648,7 +648,7 @@ These are local demo accounts only. Set `SEED_DEMO_DATA=false` anywhere real use
 cd backend
 mvn -B verify      # needs Docker: Testcontainers starts PostgreSQL 16 and Redis 7
 ```
-98 tests. Integration tests extend `BaseIntegrationTest`: one PostgreSQL and one Redis container per
+99 tests. Integration tests extend `BaseIntegrationTest`: one PostgreSQL and one Redis container per
 run, schema built by the real Flyway migrations and validated by Hibernate, and every test starts from
 truncated tables and an empty Redis. Real engines are used (not H2) because the behaviour under test
 depends on them: `FOR UPDATE`, unique and partial indexes, Lua scripts, TTLs. Coverage report:
@@ -666,7 +666,7 @@ depends on them: `FOR UPDATE`, unique and partial indexes, Lua scripts, TTLs. Co
 | `security/PaymentWebhookIdempotencyIntegrationTest`, `security/PaymentWebhookSecurityIntegrationTest` | signature, timestamp, tampering, duplicate and concurrent duplicate deliveries, checkout + commission |
 | `concurrency/DuplicateProtectionIntegrationTest` | one review per user and book, one ACTIVE subscription, one book per ISBN; parallel requests leave 1 row and get 409 |
 | `concurrency/BookCounterLostUpdateIntegrationTest` | counters do not lose concurrent increments; readers can save progress |
-| `otp/OtpServiceIntegrationTest` | single use, 3-attempt lock, newest code only, 5 per hour |
+| `otp/OtpServiceIntegrationTest` | single use, 3-attempt lock (also under parallel guesses), newest code only, 5 per hour |
 | `ratelimit/RateLimitFilterTest`, `web/ClientIpResolverTest` | 429 + Retry-After, stricter auth budget, health / webhook not limited, spoofed XFF ignored |
 | `ratelimit/RedisFallbackRateLimiterIntegrationTest` | Redis counter shared across instances; fallback still limits when Redis is down |
 | `resilience/RedisOutageIntegrationTest` | the app works with Redis down (catalog, login, health degraded) |
@@ -686,7 +686,6 @@ hand on `main`.
 - **Checkout has no idempotency key.** Pressing "Buy" twice creates two orders. Fix: an
   `Idempotency-Key` header stored under a unique constraint.
 - **No optimistic locking (`@Version`).** Concurrent edits of the same book: last write wins.
-- **OTP verify does not lock the row.** Two guesses at the very same moment may count as one attempt.
 - **Access tokens cannot be revoked before expiry** (15 minutes). A Redis deny-list by token id would
   fix it.
 - **Emails are sent inside the transaction.** If the commit fails after sending, the user may get a
