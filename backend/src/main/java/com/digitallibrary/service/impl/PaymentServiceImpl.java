@@ -12,6 +12,8 @@ import com.digitallibrary.service.CommissionService;
 import com.digitallibrary.service.PaymentService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
@@ -24,6 +26,7 @@ import javax.crypto.spec.SecretKeySpec;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.HexFormat;
 import java.util.List;
@@ -51,6 +54,16 @@ public class PaymentServiceImpl implements PaymentService {
     @Value("${app.payment.webhook-secret.mock:}")
     private String mockWebhookSecret;
 
+    /** MOCK checkout completes instantly with no money moving; switch off where real payments are taken. */
+    @Value("${app.payment.mock-gateway-enabled:true}")
+    private boolean mockGatewayEnabled;
+
+    /** Max age of a timestamped webhook signature (t=...,v1=...) before it is rejected as a replay. */
+    @Value("${app.payment.webhook-tolerance-seconds:300}")
+    private long webhookToleranceSeconds;
+
+    private final ObjectMapper objectMapper = new ObjectMapper();
+
     public PaymentServiceImpl(PaymentRepository paymentRepository,
                               OrderRepository orderRepository,
                               BookRepository bookRepository,
@@ -71,9 +84,17 @@ public class PaymentServiceImpl implements PaymentService {
         AppUser user = appUserRepository.findByEmail(userEmail)
                 .orElseThrow(() -> new ResourceNotFoundException("User not found"));
 
-        List<Book> books = bookRepository.findAllById(request.getBookIds());
-        if (books.isEmpty()) {
-            throw new ResourceNotFoundException("No valid books found for checkout");
+        List<Long> requestedIds = request.getBookIds().stream().distinct().toList();
+        List<Book> books = bookRepository.findAllById(requestedIds).stream()
+                .filter(b -> b.getDeletedAt() == null && b.isPublished())
+                .toList();
+        if (books.size() != requestedIds.size()) {
+            throw new ResourceNotFoundException("One or more books are not available for purchase");
+        }
+        String gateway = request.getPaymentGateway() != null
+                ? request.getPaymentGateway().toUpperCase(Locale.ROOT) : "MOCK";
+        if ("MOCK".equals(gateway) && !mockGatewayEnabled) {
+            throw new IllegalArgumentException("The MOCK payment gateway is disabled");
         }
 
         BigDecimal totalAmount = BigDecimal.ZERO;
@@ -87,14 +108,17 @@ public class PaymentServiceImpl implements PaymentService {
         order.setStatus("PENDING");
         Order savedOrder = orderRepository.save(order);
 
-        // Create order items and calculate commissions
+        // Create order items, flush so they are persisted (cascade from the managed order),
+        // then record commissions, which reference the persisted items.
         for (Book book : books) {
             OrderItem item = new OrderItem(savedOrder, book, book.getVendorProfile(),
                     book.getPrice(), BigDecimal.ZERO, BigDecimal.ZERO);
             savedOrder.getItems().add(item);
+        }
+        orderRepository.flush();
+        for (OrderItem item : savedOrder.getItems()) {
             commissionService.calculateAndRecordCommission(item);
         }
-        orderRepository.save(savedOrder);
 
         // Calculate platform fee
         BigDecimal platformFee = BigDecimal.ZERO;
@@ -106,8 +130,6 @@ public class PaymentServiceImpl implements PaymentService {
 
         // Create payment record (simulating gateway — in production, this would create a Stripe/Razorpay session)
         String transactionId = "TXN-" + UUID.randomUUID().toString().substring(0, 12).toUpperCase();
-        String gateway = request.getPaymentGateway() != null ? request.getPaymentGateway() : "MOCK";
-        
         Payment payment = new Payment(user, gateway, transactionId, totalAmount, "INR", "PENDING");
         payment.setOrder(savedOrder);
         payment.setPaymentIntentId("pi_" + UUID.randomUUID().toString().replace("-", "").substring(0, 24));
@@ -118,10 +140,9 @@ public class PaymentServiceImpl implements PaymentService {
             savedOrder.setStatus("PAID");
             orderRepository.save(savedOrder);
 
-            // Update book sales count
+            // Atomic increments: concurrent purchases of the same book cannot lose updates
             for (Book book : books) {
-                book.setTotalSales(book.getTotalSales() + 1);
-                bookRepository.save(book);
+                bookRepository.incrementTotalSales(book.getId());
             }
 
             // Send email receipt
@@ -135,20 +156,46 @@ public class PaymentServiceImpl implements PaymentService {
         return PaymentResponse.fromEntity(savedPayment);
     }
 
+    /**
+     * Processes a signed gateway webhook exactly once per payment state change.
+     *
+     * <ol>
+     *   <li>Verify the HMAC signature (and timestamp, if present) before touching the DB.</li>
+     *   <li>Lock the payment row (SELECT ... FOR UPDATE) so concurrent duplicate
+     *       deliveries are serialised.</li>
+     *   <li>SUCCESS is terminal: a repeated SUCCESS or a late FAILED is acknowledged
+     *       with 200 but changes nothing, so gateway retries never double-credit.</li>
+     * </ol>
+     * Payload: JSON {@code {"transactionId": "...", "status": "SUCCESS|FAILED"}}, or a bare
+     * transaction id (treated as SUCCESS) for the simple MOCK gateway.
+     */
     @Override
     @Transactional
     public PaymentResponse handleWebhook(String gateway, String payload, String signature) {
         verifyWebhookSignature(gateway, payload, signature);
+        WebhookEvent event = parseWebhook(payload);
 
-        // Parse the payload — in production this would be JSON from Stripe/Razorpay
-        // For now we'll use the payload as the transaction ID
-        Payment payment = paymentRepository.findByTransactionId(payload)
-                .orElseThrow(() -> new ResourceNotFoundException("Payment not found for transaction: " + payload));
+        Payment payment = paymentRepository.findByTransactionIdForUpdate(event.transactionId())
+                .orElseThrow(() -> new ResourceNotFoundException("Payment not found for transaction: " + event.transactionId()));
+
+        if (!payment.getPaymentGateway().equalsIgnoreCase(gateway)) {
+            throw new IllegalArgumentException("Webhook gateway does not match the payment's gateway");
+        }
 
         if ("SUCCESS".equals(payment.getStatus())) {
-            // Already processed — gateways retry webhooks, so this must be a no-op, not a re-count.
-            log.info("Webhook for transaction {} already processed, skipping", payment.getTransactionId());
+            // Already processed: gateways retry webhooks, so this must be a no-op, not a re-count.
+            log.info("Webhook for transaction {} ignored: payment already SUCCESS (event status {})",
+                    payment.getTransactionId(), event.status());
             return PaymentResponse.fromEntity(payment);
+        }
+
+        if ("FAILED".equals(event.status())) {
+            payment.setStatus("FAILED");
+            payment.setRawResponse("webhook_failed_at=" + LocalDateTime.now());
+            if (payment.getOrder() != null) {
+                payment.getOrder().setStatus("FAILED");
+            }
+            return PaymentResponse.fromEntity(paymentRepository.save(payment));
         }
 
         payment.setStatus("SUCCESS");
@@ -159,22 +206,44 @@ public class PaymentServiceImpl implements PaymentService {
             order.setStatus("PAID");
             orderRepository.save(order);
 
-            // Update book sales
             for (OrderItem item : order.getItems()) {
-                Book book = item.getBook();
-                book.setTotalSales(book.getTotalSales() + 1);
-                bookRepository.save(book);
+                bookRepository.incrementTotalSales(item.getBook().getId());
             }
         }
 
         Payment savedPayment = paymentRepository.save(payment);
 
-        // Send confirmation email
         String subject = "Payment Confirmed - Digital Library";
         String body = "Your payment has been confirmed. Transaction: " + payment.getTransactionId();
         awsNotificationService.sendEmail(payment.getUser().getEmail(), subject, body);
 
         return PaymentResponse.fromEntity(savedPayment);
+    }
+
+    record WebhookEvent(String transactionId, String status) {}
+
+    WebhookEvent parseWebhook(String payload) {
+        if (payload == null || payload.isBlank()) {
+            throw new IllegalArgumentException("Empty webhook payload");
+        }
+        String trimmed = payload.trim();
+        if (!trimmed.startsWith("{")) {
+            return new WebhookEvent(trimmed, "SUCCESS");
+        }
+        try {
+            JsonNode node = objectMapper.readTree(trimmed);
+            String txn = node.path("transactionId").asText(null);
+            String status = node.path("status").asText("SUCCESS").toUpperCase(Locale.ROOT);
+            if (txn == null || txn.isBlank()) {
+                throw new IllegalArgumentException("Webhook payload has no transactionId");
+            }
+            if (!status.equals("SUCCESS") && !status.equals("FAILED")) {
+                throw new IllegalArgumentException("Unsupported webhook status: " + status);
+            }
+            return new WebhookEvent(txn, status);
+        } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+            throw new IllegalArgumentException("Malformed webhook payload");
+        }
     }
 
     /**
@@ -192,17 +261,33 @@ public class PaymentServiceImpl implements PaymentService {
             throw new AuthenticationException("Missing webhook signature");
         }
 
-        String candidate = signature.contains("=") ? signature.substring(signature.indexOf('=') + 1) : signature;
-        String expected = hmacSha256Hex(secret, payload == null ? "" : payload);
-
-        boolean valid;
-        try {
-            valid = MessageDigest.isEqual(
-                    expected.getBytes(StandardCharsets.UTF_8),
-                    candidate.getBytes(StandardCharsets.UTF_8));
-        } catch (Exception e) {
-            valid = false;
+        String body = payload == null ? "" : payload;
+        String candidate;
+        String signedContent;
+        if (signature.startsWith("t=") && signature.contains(",v1=")) {
+            // Timestamped form "t=<epochSeconds>,v1=<hex>" signs "<t>.<payload>" and bounds replay age.
+            String[] parts = signature.split(",v1=", 2);
+            long timestamp;
+            try {
+                timestamp = Long.parseLong(parts[0].substring(2));
+            } catch (NumberFormatException e) {
+                throw new AuthenticationException("Invalid webhook signature");
+            }
+            if (Math.abs(Instant.now().getEpochSecond() - timestamp) > webhookToleranceSeconds) {
+                throw new AuthenticationException("Webhook timestamp outside tolerance");
+            }
+            candidate = parts[1];
+            signedContent = timestamp + "." + body;
+        } else {
+            candidate = signature.startsWith("sha256=") ? signature.substring("sha256=".length()) : signature;
+            signedContent = body;
         }
+        String expected = hmacSha256Hex(secret, signedContent);
+
+        // Constant-time comparison so the signature cannot be guessed byte by byte via timing.
+        boolean valid = MessageDigest.isEqual(
+                expected.getBytes(StandardCharsets.UTF_8),
+                candidate.toLowerCase(Locale.ROOT).getBytes(StandardCharsets.UTF_8));
         if (!valid) {
             throw new AuthenticationException("Invalid webhook signature");
         }
