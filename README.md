@@ -565,7 +565,7 @@ token on a protected endpoint gives `401`, and a valid token with the wrong role
 #### `POST /api/admin/ai/ask`
 - **Who:** Admin. **Request:** `{"prompt":"Summarise..."}` (at most 500 characters). **Response:** `{answer}`.
 - **Flow:** `AiController.ask()` -> `AiServiceImpl.ask()` -> Spring AI `ChatClient` -> Gemini.
-- **Why `@Lazy`:** without an API key there is no `ChatModel` bean; `@Lazy` lets the app start anyway and builds the AI service on first use.
+- **Why `@Lazy`:** without an API key `OptionalAiKeyEnvironmentPostProcessor` sets `spring.ai.model.chat=none` (Spring AI would otherwise fail startup with "Incomplete Google GenAI configuration"), so there is no `ChatModel` bean; `@Lazy` lets the app start anyway and builds the AI service on first use.
 - **Failure:** a model error, or no key configured -> `500` with the generic message. Tests replace `AiService` with a mock (`AiControllerTest`: admin `200`, user `403`, anonymous `401`).
 - **Limits:** admin only and 500-character prompts keep cost and abuse down; there is no per-user token quota.
 
@@ -647,7 +647,7 @@ All settings live in `application.properties` and can be overridden with environ
 | `STRIPE_WEBHOOK_SECRET`, `RAZORPAY_WEBHOOK_SECRET`, `MOCK_WEBHOOK_SECRET` | empty, empty, development value | webhook HMAC secrets (empty = reject) |
 | `PAYMENT_MOCK_ENABLED` | `true` | instant MOCK checkout and self-activated paid plans (demo only) |
 | `AWS_MOCK_ENABLED` | `true` | log instead of calling S3 / SES / SNS |
-| `GOOGLE_GENAI_API_KEY` | empty | enables the admin AI endpoint |
+| `GOOGLE_GENAI_API_KEY` | empty | enables the admin AI endpoint; empty = AI endpoint off, the rest of the app starts normally (`OptionalAiKeyEnvironmentPostProcessor`) |
 | `SEED_DEMO_DATA` | `true` | demo accounts with public passwords; disable wherever real users exist |
 | `CHECKOUT_DUPLICATE_WINDOW_SECONDS` | `60` | without an Idempotency-Key, the same cart again within this time returns the first payment |
 | `APP_CORS_ALLOWED_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | browser origins allowed to call the API |
@@ -726,7 +726,7 @@ These are local demo accounts only. Set `SEED_DEMO_DATA=false` anywhere real use
 cd backend
 mvn -B verify      # needs Docker: Testcontainers starts PostgreSQL 16 and Redis 7
 ```
-132 tests. Integration tests extend `BaseIntegrationTest`: one PostgreSQL and one Redis container per
+134 tests. Integration tests extend `BaseIntegrationTest`: one PostgreSQL and one Redis container per
 run, schema built by the real Flyway migrations and validated by Hibernate, and every test starts from
 truncated tables and an empty Redis. Real engines are used (not H2) because the behaviour under test
 depends on them: `FOR UPDATE`, unique and partial indexes, Lua scripts, TTLs. Coverage report:
@@ -739,6 +739,7 @@ depends on them: `FOR UPDATE`, unique and partial indexes, Lua scripts, TTLs. Co
 | `security/AccessTokenDenylistTest` | jti deny-list and logout-all cutoff rules (before / same second / after); Redis down: fail-open accepts, fail-closed rejects, Redis skipped for 30 s after a failure, logout does not throw; TTL and skipped (expired / id-less) tokens |
 | `security/JwtAuthenticationIntegrationTest` | expired / forged / malformed / disabled-account JWT = 401; role read from the DB |
 | `security/AuthSecurityIntegrationTest`, `ai/AiControllerTest` | login 200 / 401; admin routes 401 vs 403 vs 200 |
+| `startup/ProductionWiringIntegrationTest` | the app starts with the production `application.properties` and the real Gemini `ChatModel` from Spring AI auto-configuration (dummy key, no call made); with no Gemini key it still starts and only the AI endpoint is off (`OptionalAiKeyEnvironmentPostProcessor`) |
 | `catalog/BookOwnershipIntegrationTest` | vendors edit only their own books, forbidden attempts audited, only admins delete, drafts hidden |
 | `catalog/BookCatalogIntegrationTest` | public list and search hide drafts |
 | `catalog/ZipProcessingServiceTest` | ZIP bundle: metadata read, cover and book file uploaded with the right content type, a `../` entry refused before anything is written or uploaded, empty or non-zip upload rejected |
