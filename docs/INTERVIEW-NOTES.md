@@ -190,6 +190,15 @@ have many cancelled/expired rows but only one ACTIVE. Resubscribing cancels the 
 row with `saveAndFlush` first, because Hibernate would otherwise run the INSERT before
 the UPDATE and hit the index (`resubscribing_cancelsTheOldSubscription_...`).
 
+**Two readers review the same book at the same moment. Is the average right?**
+It was not. Each transaction inserted its review and ran `AVG` before the other one
+committed, so each saw only its own rating, and whichever committed last stored a
+wrong average. `addReview` and `deleteReview` now load the book with
+`BookRepository.findByIdForUpdate` (`SELECT ... FOR UPDATE`) first, so the second
+reviewer waits and then sees the first review. The test holds reader A's transaction
+open while reader B reviews (`secondReviewerWaitsForTheFirst_soBothRatingsAreInTheAverage`).
+Deleting the last review now resets the average to 0 instead of keeping the old value.
+
 **Favourites, reading history, vendor applications?**
 All have database unique constraints (`uk_user_book_favorite`, `uk_user_book_history`,
 `vendor_profiles.user_id`). The service checks first for a friendly answer; the

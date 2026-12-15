@@ -34,7 +34,7 @@ Short interview Q&A: [docs/INTERVIEW-NOTES.md](docs/INTERVIEW-NOTES.md).
 | AI | Spring AI + Google Gemini (admin only) | `POST /api/admin/ai/ask` |
 | Cloud | AWS S3 (pre-signed URLs), SES (email), SNS (SMS), all mockable | files and notifications |
 | Frontend | React 18, MUI, nginx | single-page app |
-| Tests | JUnit 5, MockMvc, Testcontainers (real PostgreSQL + Redis), AssertJ, JaCoCo | 104 backend tests |
+| Tests | JUnit 5, MockMvc, Testcontainers (real PostgreSQL + Redis), AssertJ, JaCoCo | 106 backend tests |
 | Delivery | Docker, docker compose, GitHub Actions | build, test, images |
 
 ---
@@ -190,7 +190,7 @@ as text.
 | Problem | Technique | Where |
 |---|---|---|
 | Two identical inserts at the same moment | `UNIQUE` constraint / partial unique index; the loser gets `DataIntegrityViolationException`, mapped to `409` | `users`, `vendor_profiles`, `favorites`, `reading_history`, `reviews`, `user_subscriptions`, `books.isbn`, `payments.transaction_id`, `payments(user_id, idempotency_key)` |
-| Two requests changing the same row (money, sessions) | Pessimistic lock `SELECT ... FOR UPDATE` (`@Lock(PESSIMISTIC_WRITE)`) | `PaymentRepository.findByTransactionIdForUpdate`, `RefreshTokenRepository.findByTokenForUpdate`, `OtpRepository.findValidOtpsForUpdate` |
+| Two requests changing the same row (money, sessions) | Pessimistic lock `SELECT ... FOR UPDATE` (`@Lock(PESSIMISTIC_WRITE)`) | `PaymentRepository.findByTransactionIdForUpdate`, `RefreshTokenRepository.findByTokenForUpdate`, `OtpRepository.findValidOtpsForUpdate`, `BookRepository.findByIdForUpdate` (review average) |
 | Counters incremented by many users at once | Atomic SQL `UPDATE books SET view_count = view_count + 1` (no read-modify-write) | `BookRepository.incrementViewCount`, `incrementTotalSales` |
 | Saving one field of a stale entity overwrites others | `@DynamicUpdate` on `Book`: the UPDATE contains only changed columns | `entity/Book.java` |
 | An exception must not undo a security write | `@Transactional(noRollbackFor = AuthenticationException.class)` | `RefreshTokenServiceImpl.rotateRefreshToken`, `OtpServiceImpl.verifyOtp` |
@@ -360,10 +360,12 @@ token on a protected endpoint gives `401`, and a valid token with the wrong role
 
 #### `POST /api/books/{bookId}/reviews`
 - **Who:** Signed in. **Request:** `{"rating":5,"comment":"Great"}`. **Response `201`.**
-- **Flow:** `LibraryEngagementController.addReview()` -> `LibraryEngagementServiceImpl.addReview()` -> `ReviewRepository.findByUserIdAndBookId()` -> `save()` -> `updateBookAverageRating()` (`ReviewRepository.getAverageRatingByBookId()` = SQL `AVG`, then `BookRepository.save()`)
+- **Flow:** `LibraryEngagementController.addReview()` -> `LibraryEngagementServiceImpl.addReview()` -> `BookRepository.findByIdForUpdate()` -> `ReviewRepository.findByUserIdAndBookId()` -> `save()` -> `updateBookAverageRating()` (`ReviewRepository.getAverageRatingByBookId()` = SQL `AVG`, then `BookRepository.save()`)
   1. Rating must be 1-5 (Bean Validation and a DB `CHECK`).
-  2. If this user already reviewed this book, the existing review is **updated** (upsert); otherwise a new one is inserted.
-  3. The book's average is recomputed from all moderated reviews.
+  2. The book row is loaded **with a row lock** (`SELECT ... FOR UPDATE`).
+  3. If this user already reviewed this book, the existing review is **updated** (upsert); otherwise a new one is inserted.
+  4. The book's average is recomputed from all moderated reviews.
+- **Concurrency (average):** two readers reviewing the same book at once: without the lock, each computed `AVG` without the other's uncommitted review and the last commit stored a wrong average. With the lock, the second reviewer waits, then sees the first review (`secondReviewerWaitsForTheFirst_soBothRatingsAreInTheAverage`).
 - **Duplicates / concurrency:** a double click sent twice at the same moment can pass the "already reviewed?" check twice; `UNIQUE(user_id, book_id)` (V3) rejects the second insert -> `409`. Proven by `parallelReviewPosts_leaveExactlyOneReview_andNoServerErrors` (6 parallel posts -> exactly one row, only `201` / `409`).
 - **Transaction:** the review and the average rating commit together.
 
@@ -375,9 +377,9 @@ token on a protected endpoint gives `401`, and a valid token with the wrong role
 
 #### `DELETE /api/reviews/{reviewId}`
 - **Who:** Signed in, **own review only**.
-- **Flow:** `LibraryEngagementController.deleteReview()` -> `LibraryEngagementServiceImpl.deleteReview()` -> `ReviewRepository.findById()` -> ownership check -> `delete()` -> `updateBookAverageRating()`
+- **Flow:** `LibraryEngagementController.deleteReview()` -> `LibraryEngagementServiceImpl.deleteReview()` -> `ReviewRepository.findById()` -> ownership check -> `BookRepository.findByIdForUpdate()` -> `delete()` -> `updateBookAverageRating()`
 - **Security:** someone else's review -> `ForbiddenException` -> `403`; unknown id -> `404`.
-- **Limit:** when the last review is deleted, `AVG` returns null and the old average stays on the book.
+- **Last review:** when the last review is deleted, `AVG` returns null and the average is reset to 0 (`deletingTheLastReview_resetsTheAverageToZero`).
 
 #### `POST /api/books/{bookId}/favorite`
 - **Who:** Signed in. **Response `200`.**
@@ -649,7 +651,7 @@ These are local demo accounts only. Set `SEED_DEMO_DATA=false` anywhere real use
 cd backend
 mvn -B verify      # needs Docker: Testcontainers starts PostgreSQL 16 and Redis 7
 ```
-104 tests. Integration tests extend `BaseIntegrationTest`: one PostgreSQL and one Redis container per
+106 tests. Integration tests extend `BaseIntegrationTest`: one PostgreSQL and one Redis container per
 run, schema built by the real Flyway migrations and validated by Hibernate, and every test starts from
 truncated tables and an empty Redis. Real engines are used (not H2) because the behaviour under test
 depends on them: `FOR UPDATE`, unique and partial indexes, Lua scripts, TTLs. Coverage report:
@@ -667,6 +669,7 @@ depends on them: `FOR UPDATE`, unique and partial indexes, Lua scripts, TTLs. Co
 | `security/PaymentWebhookIdempotencyIntegrationTest`, `security/PaymentWebhookSecurityIntegrationTest` | signature, timestamp, tampering, duplicate and concurrent duplicate deliveries, checkout + commission |
 | `concurrency/DuplicateProtectionIntegrationTest` | one review per user and book, one ACTIVE subscription, one book per ISBN; parallel requests leave 1 row and get 409 |
 | `concurrency/CheckoutIdempotencyIntegrationTest` | same Idempotency-Key = one order and the same payment, also under parallel double clicks; keys are per user |
+| `concurrency/ReviewAverageIntegrationTest` | two simultaneous reviews both count in the average; deleting the last review resets it to 0 |
 | `concurrency/BookCounterLostUpdateIntegrationTest` | counters do not lose concurrent increments; readers can save progress |
 | `otp/OtpServiceIntegrationTest` | single use, 3-attempt lock (also under parallel guesses), newest code only, 5 per hour |
 | `ratelimit/RateLimitFilterTest`, `web/ClientIpResolverTest` | 429 + Retry-After, stricter auth budget, health / webhook not limited, spoofed XFF ignored |
