@@ -34,7 +34,7 @@ Short interview Q&A: [docs/INTERVIEW-NOTES.md](docs/INTERVIEW-NOTES.md).
 | AI | Spring AI + Google Gemini (admin only) | `POST /api/admin/ai/ask` |
 | Cloud | AWS S3 (pre-signed URLs), SES (email), SNS (SMS), all mockable | files and notifications |
 | Frontend | React 18, MUI, nginx | single-page app |
-| Tests | JUnit 5, MockMvc, Testcontainers (real PostgreSQL + Redis), AssertJ, JaCoCo | 106 backend tests |
+| Tests | JUnit 5, MockMvc, Testcontainers (real PostgreSQL + Redis), AssertJ, JaCoCo | 109 backend tests |
 | Delivery | Docker, docker compose, GitHub Actions | build, test, images |
 
 ---
@@ -350,7 +350,7 @@ token on a protected endpoint gives `401`, and a valid token with the wrong role
 - **Who:** Vendor/Admin. **Part:** `file` = a `.zip` with `metadata.json`, a cover image and a book file (pdf / epub / mobi / txt).
 - **Flow:** `BookController.uploadZipBundle()` -> `BookServiceImpl.uploadZipBundle()` -> `ZipProcessingServiceImpl.processZipFile()` -> `AwsS3Service.uploadFile()` -> `BookRepository.save()`; `@CacheEvict`
   1. Not a `.zip`, or empty -> `400`.
-  2. Each entry is extracted to a temp folder. **Zip Slip guard:** an entry such as `../../etc/passwd` that resolves outside the temp folder is refused.
+  2. Each entry is extracted to a temp folder. **Zip Slip guard:** an entry such as `../../etc/passwd` that resolves outside the temp folder is refused (`catalog/ZipProcessingServiceTest`).
   3. Cover and book file are uploaded to S3; `metadata.json` fills title, author, category, ISBN and price, with defaults (a bad price is ignored and logged).
   4. The temp folder is always deleted in `finally`.
   5. The book is created as **published**.
@@ -651,7 +651,7 @@ These are local demo accounts only. Set `SEED_DEMO_DATA=false` anywhere real use
 cd backend
 mvn -B verify      # needs Docker: Testcontainers starts PostgreSQL 16 and Redis 7
 ```
-106 tests. Integration tests extend `BaseIntegrationTest`: one PostgreSQL and one Redis container per
+109 tests. Integration tests extend `BaseIntegrationTest`: one PostgreSQL and one Redis container per
 run, schema built by the real Flyway migrations and validated by Hibernate, and every test starts from
 truncated tables and an empty Redis. Real engines are used (not H2) because the behaviour under test
 depends on them: `FOR UPDATE`, unique and partial indexes, Lua scripts, TTLs. Coverage report:
@@ -664,6 +664,7 @@ depends on them: `FOR UPDATE`, unique and partial indexes, Lua scripts, TTLs. Co
 | `security/AuthSecurityIntegrationTest`, `ai/AiControllerTest` | login 200 / 401; admin routes 401 vs 403 vs 200 |
 | `catalog/BookOwnershipIntegrationTest` | vendors edit only their own books, forbidden attempts audited, only admins delete, drafts hidden |
 | `catalog/BookCatalogIntegrationTest` | public list and search hide drafts |
+| `catalog/ZipProcessingServiceTest` | ZIP bundle: metadata read, cover and book file uploaded with the right content type, a `../` entry refused before anything is written or uploaded, empty or non-zip upload rejected |
 | `catalog/CatalogCacheIntegrationTest` | catalog cached in Redis, evicted on write, TTL set |
 | `catalog/ContentAccessIntegrationTest`, `subscription/SubscriptionIntegrationTest` | paid file URL only for buyers / subscribers / owners / admins; path traversal blocked; plan cache |
 | `security/PaymentWebhookIdempotencyIntegrationTest`, `security/PaymentWebhookSecurityIntegrationTest` | signature, timestamp, tampering, duplicate and concurrent duplicate deliveries, checkout + commission |
