@@ -34,7 +34,7 @@ Short interview Q&A: [docs/INTERVIEW-NOTES.md](docs/INTERVIEW-NOTES.md).
 | AI | Spring AI + Google Gemini (admin only) | `POST /api/admin/ai/ask` |
 | Cloud | AWS S3 (pre-signed URLs), SES (email), SNS (SMS), all mockable | files and notifications |
 | Frontend | React 18, React Router 7, axios 1.22, MUI, nginx | single-page app (see 6.7) |
-| Tests | JUnit 5, MockMvc, Testcontainers (real PostgreSQL + Redis), AssertJ, JaCoCo; Jest (from react-scripts) | 109 backend tests, 7 frontend tests |
+| Tests | JUnit 5, MockMvc, Testcontainers (real PostgreSQL + Redis), AssertJ, JaCoCo; Jest (from react-scripts) | 112 backend tests, 7 frontend tests |
 | Delivery | Docker, docker compose, GitHub Actions | build, test, images |
 
 ---
@@ -115,6 +115,9 @@ backend/src/main/java/com/digitallibrary/
   entity/                          JPA entities, one per table
   enums/                           UserRole, SubscriptionPlan, ContentType, AccessType
   exception/                       custom exceptions + GlobalExceptionHandler
+  notification/
+    EmailRequestedEvent.java       "send this email" event that services publish inside a transaction
+    EmailAfterCommitListener.java  @TransactionalEventListener(AFTER_COMMIT): sends the email only after commit
   ratelimit/
     RateLimitFilter.java           servlet filter: picks the budget, writes 429
     RateLimiter.java               small interface (tryAcquire) so the filter can be unit tested
@@ -456,7 +459,7 @@ token on a protected endpoint gives `401`, and a valid token with the wrong role
   4. The gateway defaults to MOCK; MOCK is refused (`400`) when `PAYMENT_MOCK_ENABLED=false`.
   5. The order (PENDING) and one item per book are saved; the items are flushed so they have ids.
   6. For each item the commission is computed with `BigDecimal` (platform = price x rate / 100, HALF_UP to 2 decimals; vendor = price - platform; a book with no vendor gives the platform 100%) and a `commissions` row is written.
-  7. MOCK: payment SUCCESS, order PAID, `total_sales` incremented atomically per book, receipt email. Real gateways: the payment stays PENDING until the webhook.
+  7. MOCK: payment SUCCESS, order PAID, `total_sales` incremented atomically per book, receipt email (published as `EmailRequestedEvent`, sent by `EmailAfterCommitListener` only after the checkout transaction commits). Real gateways: the payment stays PENDING until the webhook.
 - **Transaction:** the whole checkout is **one** `@Transactional`. If anything fails, order, items, commissions and payment all roll back: no half-created orders.
 - **Duplicates / idempotency:** with an `Idempotency-Key`, a retry or double click returns the first payment (`sameKeyTwice_createsOneOrder_andReturnsTheSamePayment`). If two requests with the same key arrive at the same moment, both miss the lookup; the payment row is inserted with `saveAndFlush` before the sale is counted or an email is sent, so the second insert hits `uk_payments_user_idempotency_key`, its whole transaction (order, items, commissions) rolls back and it gets `409` (`parallelDoubleClicksWithOneKey_chargeOnce`). The key is unique per user, so two users can use the same value. Without a key, every call is a new order.
 - **Concurrency:** two buyers of the same book at once -> both sales are counted (`UPDATE ... total_sales + 1`).
@@ -658,6 +661,23 @@ never decides what data a user may see.
 `follow-redirects` 1.16.3 are on patched versions; `npm audit --omit=dev --audit-level=high` reports 0
 vulnerabilities and CI fails if a high or critical runtime advisory appears.
 
+### 6.8 Emails are sent only after the transaction commits
+Services never call SES directly inside their `@Transactional` method any more. They publish an
+`EmailRequestedEvent(toEmail, subject, body)` with Spring's `ApplicationEventPublisher`.
+`EmailAfterCommitListener.sendEmail()` is a `@TransactionalEventListener(phase = AFTER_COMMIT,
+fallbackExecution = true)`:
+1. The service publishes the event; Spring parks it on the current transaction.
+2. The transaction commits -> the listener calls `AwsNotificationService.sendEmail()`.
+3. The transaction rolls back -> the event is dropped, no email.
+4. No transaction at all -> `fallbackExecution = true` sends it at once instead of losing it.
+5. SES throws after the commit -> the listener logs the error and swallows it, because the data is
+   already saved and the HTTP call must not turn into a 500.
+
+Used by: checkout receipt and webhook confirmation (`PaymentServiceImpl`), vendor approve / reject
+(`VendorServiceImpl`), subscribe and nightly expiry (`SubscriptionServiceImpl`), OTP email
+(`OtpServiceImpl`). SMS OTPs still go out directly. Proved by `notification/EmailAfterCommitIntegrationTest`
+(rollback -> no email, commit -> exactly one email, SES failure after commit -> request still succeeds).
+
 ---
 
 ## 7. How to run and how to test
@@ -685,7 +705,7 @@ These are local demo accounts only. Set `SEED_DEMO_DATA=false` anywhere real use
 cd backend
 mvn -B verify      # needs Docker: Testcontainers starts PostgreSQL 16 and Redis 7
 ```
-109 tests. Integration tests extend `BaseIntegrationTest`: one PostgreSQL and one Redis container per
+112 tests. Integration tests extend `BaseIntegrationTest`: one PostgreSQL and one Redis container per
 run, schema built by the real Flyway migrations and validated by Hibernate, and every test starts from
 truncated tables and an empty Redis. Real engines are used (not H2) because the behaviour under test
 depends on them: `FOR UPDATE`, unique and partial indexes, Lua scripts, TTLs. Coverage report:
@@ -712,6 +732,7 @@ depends on them: `FOR UPDATE`, unique and partial indexes, Lua scripts, TTLs. Co
 | `resilience/RedisOutageIntegrationTest` | the app works with Redis down (catalog, login, health degraded) |
 | `vendor/VendorOnboardingIntegrationTest` | onboarding flow, duplicate application 409, commission rate validation |
 | `engagement/EngagementIntegrationTest` | reviews and favourites basic flow |
+| `notification/EmailAfterCommitIntegrationTest` | checkout rolled back -> no email; committed -> exactly one email; an SES error after commit does not fail the request |
 
 Frontend tests (Jest + jsdom, the runner that ships with `react-scripts`; no extra test library):
 ```bash
@@ -748,8 +769,9 @@ tools (`devDependencies`); nginx serves the compiled files.
 - **No optimistic locking (`@Version`).** Concurrent edits of the same book: last write wins.
 - **Access tokens cannot be revoked before expiry** (15 minutes). A Redis deny-list by token id would
   fix it.
-- **Emails are sent inside the transaction.** If the commit fails after sending, the user may get a
-  receipt for a rolled-back order (harmless in mock mode; real SES should use an after-commit event).
+- **Emails are sent after commit, but only once and in the request thread.** If SES fails after the
+  commit, the email is lost (it is logged, not retried); a transactional outbox table would be needed
+  for guaranteed delivery. The send also adds SES latency to the response. SMS OTPs are not deferred.
 - **Uploaded S3 objects are not cleaned up** if the database transaction rolls back afterwards.
 - **Mock S3 mode** (and a failed real presign) returns a placeholder URL
   `http://localhost:8000/api/files/download?key=...` that does not serve the file.

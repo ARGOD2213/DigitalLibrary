@@ -1,5 +1,7 @@
 package com.digitallibrary.service.impl;
 
+import com.digitallibrary.notification.EmailRequestedEvent;
+import org.springframework.context.ApplicationEventPublisher;
 import com.digitallibrary.entity.AppUser;
 import com.digitallibrary.entity.Otp;
 import com.digitallibrary.exception.AuthenticationException;
@@ -31,13 +33,16 @@ public class OtpServiceImpl implements OtpService {
 
     private final OtpRepository otpRepository;
     private final AwsNotificationService notificationService;
+    private final ApplicationEventPublisher eventPublisher;
 
     @Value("${aws.mock-enabled:true}")
     private boolean mockEnabled;
 
-    public OtpServiceImpl(OtpRepository otpRepository, AwsNotificationService notificationService) {
+    public OtpServiceImpl(OtpRepository otpRepository, AwsNotificationService notificationService,
+                          ApplicationEventPublisher eventPublisher) {
         this.otpRepository = otpRepository;
         this.notificationService = notificationService;
+        this.eventPublisher = eventPublisher;
     }
 
     @Override
@@ -133,7 +138,8 @@ public class OtpServiceImpl implements OtpService {
     private void sendEmailOtp(String email, String code, String type) {
         String subject = getEmailSubject(type);
         String body = buildEmailBody(code, type);
-        notificationService.sendEmail(email, subject, body);
+        // Sent after commit, so a code is never mailed for an OTP row that was rolled back.
+        eventPublisher.publishEvent(new EmailRequestedEvent(email, subject, body));
     }
 
     private void sendSmsOtp(String phone, String code, String type) {

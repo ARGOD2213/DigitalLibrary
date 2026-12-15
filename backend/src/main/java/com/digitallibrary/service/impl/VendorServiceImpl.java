@@ -1,5 +1,7 @@
 package com.digitallibrary.service.impl;
 
+import com.digitallibrary.notification.EmailRequestedEvent;
+import org.springframework.context.ApplicationEventPublisher;
 import com.digitallibrary.dto.BookResponse;
 import com.digitallibrary.dto.CommissionResponse;
 import com.digitallibrary.dto.PageResponse;
@@ -16,7 +18,6 @@ import com.digitallibrary.repository.AppUserRepository;
 import com.digitallibrary.repository.BookRepository;
 import com.digitallibrary.repository.CommissionRepository;
 import com.digitallibrary.repository.VendorProfileRepository;
-import com.digitallibrary.service.AwsNotificationService;
 import com.digitallibrary.service.VendorService;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
@@ -33,18 +34,18 @@ public class VendorServiceImpl implements VendorService {
 
     private final VendorProfileRepository vendorProfileRepository;
     private final AppUserRepository appUserRepository;
-    private final AwsNotificationService awsNotificationService;
+    private final ApplicationEventPublisher eventPublisher;
     private final BookRepository bookRepository;
     private final CommissionRepository commissionRepository;
 
     public VendorServiceImpl(VendorProfileRepository vendorProfileRepository,
                              AppUserRepository appUserRepository,
-                             AwsNotificationService awsNotificationService,
+                             ApplicationEventPublisher eventPublisher,
                              BookRepository bookRepository,
                              CommissionRepository commissionRepository) {
         this.vendorProfileRepository = vendorProfileRepository;
         this.appUserRepository = appUserRepository;
-        this.awsNotificationService = awsNotificationService;
+        this.eventPublisher = eventPublisher;
         this.bookRepository = bookRepository;
         this.commissionRepository = commissionRepository;
     }
@@ -112,7 +113,7 @@ public class VendorServiceImpl implements VendorService {
         // Send Notification
         String subject = "Vendor Application Approved - Digital Library";
         String body = "Congratulations! Your vendor application for '" + profile.getStoreName() + "' has been approved.";
-        awsNotificationService.sendEmail(user.getEmail(), subject, body);
+        eventPublisher.publishEvent(new EmailRequestedEvent(user.getEmail(), subject, body));
 
         return VendorResponse.fromEntity(savedProfile);
     }
@@ -137,7 +138,7 @@ public class VendorServiceImpl implements VendorService {
         }
         String body = "We regret to inform you that your vendor application for '" + profile.getStoreName()
                 + "' has been rejected. Reason: " + reasonText;
-        awsNotificationService.sendEmail(user.getEmail(), subject, body);
+        eventPublisher.publishEvent(new EmailRequestedEvent(user.getEmail(), subject, body));
 
         return VendorResponse.fromEntity(savedProfile);
     }

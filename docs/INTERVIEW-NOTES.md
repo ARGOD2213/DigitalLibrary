@@ -160,9 +160,21 @@ secret is configured.
 `initiateCheckout` is one transaction: order, items, commissions, payment. Items are
 flushed (cascade from the managed order) before commissions reference them - the
 earlier order of operations threw `TransientPropertyValueException` (500) for any
-book that had a vendor profile. Emails are sent from inside the transaction in mock
-mode; with real SES this should move to an after-commit event so a rollback cannot
-send a receipt.
+book that had a vendor profile. The receipt email is not sent inside the
+transaction: the service publishes an `EmailRequestedEvent` and
+`EmailAfterCommitListener` (`@TransactionalEventListener(phase = AFTER_COMMIT)`) sends it
+only after the commit, so a rollback can never send a receipt.
+
+**Why AFTER_COMMIT and not just "send at the end of the method"?**
+The end of the method is still inside the transaction; the commit can fail after it
+(constraint checked at flush, connection lost). AFTER_COMMIT runs only when the
+database has really saved the data. On rollback Spring drops the event.
+`EmailAfterCommitIntegrationTest` proves both cases.
+
+**What if SES fails after the commit?**
+The listener logs it and swallows the exception, so the user still gets a 200 for an
+order that exists. The email is lost; guaranteed delivery would need an outbox table
+plus a retrying sender. That is a known limit.
 
 ## Caching
 
@@ -307,7 +319,7 @@ go to a queue.
 - No real Stripe/Razorpay checkout-session creation; MOCK gateway is the demo path.
 - Checkout idempotency is opt-in (no key = new order each time); no `@Version` optimistic locking anywhere.
 - Access tokens are not individually revocable before expiry.
-- Notification emails are sent inside transactions (fine for the mock, should be
-  after-commit with SES).
+- Emails are sent after commit but with no retry: an SES failure after commit loses
+  that email (no outbox table).
 - Open-in-view is left at Spring's default (enabled) to keep existing lazy-loading
   endpoints working.

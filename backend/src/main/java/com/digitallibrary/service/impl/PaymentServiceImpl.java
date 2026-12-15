@@ -1,5 +1,7 @@
 package com.digitallibrary.service.impl;
 
+import com.digitallibrary.notification.EmailRequestedEvent;
+import org.springframework.context.ApplicationEventPublisher;
 import com.digitallibrary.dto.CheckoutRequest;
 import com.digitallibrary.dto.PageResponse;
 import com.digitallibrary.dto.PaymentResponse;
@@ -14,7 +16,6 @@ import com.digitallibrary.repository.AppUserRepository;
 import com.digitallibrary.repository.BookRepository;
 import com.digitallibrary.repository.OrderRepository;
 import com.digitallibrary.repository.PaymentRepository;
-import com.digitallibrary.service.AwsNotificationService;
 import com.digitallibrary.service.CommissionService;
 import com.digitallibrary.service.PaymentService;
 import org.slf4j.Logger;
@@ -57,7 +58,7 @@ public class PaymentServiceImpl implements PaymentService {
     private final BookRepository bookRepository;
     private final AppUserRepository appUserRepository;
     private final CommissionService commissionService;
-    private final AwsNotificationService awsNotificationService;
+    private final ApplicationEventPublisher eventPublisher;
 
     @Value("${app.payment.webhook-secret.stripe:}")
     private String stripeWebhookSecret;
@@ -83,13 +84,13 @@ public class PaymentServiceImpl implements PaymentService {
                               BookRepository bookRepository,
                               AppUserRepository appUserRepository,
                               CommissionService commissionService,
-                              AwsNotificationService awsNotificationService) {
+                              ApplicationEventPublisher eventPublisher) {
         this.paymentRepository = paymentRepository;
         this.orderRepository = orderRepository;
         this.bookRepository = bookRepository;
         this.appUserRepository = appUserRepository;
         this.commissionService = commissionService;
-        this.awsNotificationService = awsNotificationService;
+        this.eventPublisher = eventPublisher;
     }
 
     /**
@@ -245,7 +246,8 @@ public class PaymentServiceImpl implements PaymentService {
         String subject = "Payment Confirmation - Digital Library";
         String body = "Your payment of " + payment.getAmount() + " INR for order " + order.getOrderNumber()
                 + " was successful. Transaction ID: " + payment.getTransactionId();
-        awsNotificationService.sendEmail(user.getEmail(), subject, body);
+        // Not sent here: the listener sends it only after this checkout transaction commits.
+        eventPublisher.publishEvent(new EmailRequestedEvent(user.getEmail(), subject, body));
     }
 
     /**
@@ -317,7 +319,7 @@ public class PaymentServiceImpl implements PaymentService {
 
         String subject = "Payment Confirmed - Digital Library";
         String body = "Your payment has been confirmed. Transaction: " + payment.getTransactionId();
-        awsNotificationService.sendEmail(payment.getUser().getEmail(), subject, body);
+        eventPublisher.publishEvent(new EmailRequestedEvent(payment.getUser().getEmail(), subject, body));
 
         return PaymentResponse.fromEntity(savedPayment);
     }

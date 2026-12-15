@@ -1,5 +1,7 @@
 package com.digitallibrary.service.impl;
 
+import com.digitallibrary.notification.EmailRequestedEvent;
+import org.springframework.context.ApplicationEventPublisher;
 import com.digitallibrary.dto.CreateSubscriptionPlanRequest;
 import com.digitallibrary.dto.SubscriptionPlanResponse;
 import com.digitallibrary.dto.UserSubscriptionResponse;
@@ -10,7 +12,6 @@ import com.digitallibrary.exception.ResourceNotFoundException;
 import com.digitallibrary.repository.AppUserRepository;
 import com.digitallibrary.repository.SubscriptionPlanRepository;
 import com.digitallibrary.repository.UserSubscriptionRepository;
-import com.digitallibrary.service.AwsNotificationService;
 import com.digitallibrary.service.SubscriptionService;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.cache.annotation.CacheEvict;
@@ -29,7 +30,7 @@ public class SubscriptionServiceImpl implements SubscriptionService {
     private final SubscriptionPlanRepository planRepository;
     private final UserSubscriptionRepository userSubscriptionRepository;
     private final AppUserRepository appUserRepository;
-    private final AwsNotificationService awsNotificationService;
+    private final ApplicationEventPublisher eventPublisher;
 
     /** Same switch as the MOCK payment gateway: paid plans can be self-granted only in demo mode. */
     @Value("${app.payment.mock-gateway-enabled:true}")
@@ -38,11 +39,11 @@ public class SubscriptionServiceImpl implements SubscriptionService {
     public SubscriptionServiceImpl(SubscriptionPlanRepository planRepository,
                                    UserSubscriptionRepository userSubscriptionRepository,
                                    AppUserRepository appUserRepository,
-                                   AwsNotificationService awsNotificationService) {
+                                   ApplicationEventPublisher eventPublisher) {
         this.planRepository = planRepository;
         this.userSubscriptionRepository = userSubscriptionRepository;
         this.appUserRepository = appUserRepository;
-        this.awsNotificationService = awsNotificationService;
+        this.eventPublisher = eventPublisher;
     }
 
     /** Plans change rarely and are read on every pricing page, so they are cached (TTL 10 min). */
@@ -113,7 +114,7 @@ public class SubscriptionServiceImpl implements SubscriptionService {
         // Send Notification
         String subject = "Subscription Confirmed - Digital Library";
         String body = "You have successfully subscribed to the '" + plan.getName() + "' plan. It is valid until " + endDate.toString() + ".";
-        awsNotificationService.sendEmail(user.getEmail(), subject, body);
+        eventPublisher.publishEvent(new EmailRequestedEvent(user.getEmail(), subject, body));
 
         return UserSubscriptionResponse.fromEntity(savedSubscription);
     }
@@ -152,7 +153,7 @@ public class SubscriptionServiceImpl implements SubscriptionService {
             String subject = "Subscription Expired - Digital Library";
             String body = "Your '" + subscription.getPlan().getName() + "' subscription has expired on "
                     + subscription.getEndDate() + ". Please renew to continue enjoying premium features.";
-            awsNotificationService.sendEmail(subscription.getUser().getEmail(), subject, body);
+            eventPublisher.publishEvent(new EmailRequestedEvent(subscription.getUser().getEmail(), subject, body));
         }
     }
 }
