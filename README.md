@@ -681,7 +681,10 @@ depends on them: `FOR UPDATE`, unique and partial indexes, Lua scripts, TTLs. Co
 
 CI (`.github/workflows/ci-cd.yml`) runs `mvn -B verify` (no secrets needed), the frontend build and the
 traffic-bot tests on pushes to `main`, `develop` and `upgrade/**` branches and on pull requests to `main`. Image build and EC2 deploy run only when started by
-hand on `main`.
+hand on `main`. On pushes a dependency-audit job also runs: OWASP Dependency-Check for the backend (only
+when an `NVD_API_KEY` secret exists) and `npm audit --omit=dev --audit-level=critical` for the
+frontend. Only runtime packages are audited because `react-scripts` and its dev server are build
+tools (`devDependencies`); nginx serves the compiled files.
 
 ---
 
@@ -706,5 +709,7 @@ hand on `main`.
   during a Redis outage each instance enforces its own budget (N instances = N x limit).
 - **Cache stampede** is not handled; **open-in-view** is left at Spring's default.
 - **`authors`, `categories`, `book_files`, `notifications` tables are unused** (planned features).
+- **Frontend runtime packages have open high-severity advisories** (`axios`, `follow-redirects`,
+  `react-router`); the CI audit fails only on critical ones. Upgrading them is the next dependency task.
 - **The AI endpoint** has no per-user quota and no retrieval; it sends the prompt straight to Gemini for
   admins.
