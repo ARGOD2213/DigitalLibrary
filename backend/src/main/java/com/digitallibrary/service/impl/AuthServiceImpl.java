@@ -10,11 +10,14 @@ import com.digitallibrary.enums.SubscriptionPlan;
 import com.digitallibrary.enums.UserRole;
 import com.digitallibrary.exception.AuthenticationException;
 import com.digitallibrary.repository.AppUserRepository;
+import com.digitallibrary.security.AccessTokenDenylist;
 import com.digitallibrary.security.CustomUserDetailsService;
 import com.digitallibrary.security.JwtService;
 import com.digitallibrary.service.AuthService;
 import com.digitallibrary.service.RefreshTokenService;
 import com.digitallibrary.service.RefreshTokenService.IssuedRefreshToken;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.Authentication;
@@ -26,25 +29,30 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 public class AuthServiceImpl implements AuthService {
 
+    private static final Logger log = LoggerFactory.getLogger(AuthServiceImpl.class);
+
     private final AuthenticationManager authenticationManager;
     private final JwtService jwtService;
     private final CustomUserDetailsService userDetailsService;
     private final AppUserRepository appUserRepository;
     private final RefreshTokenService refreshTokenService;
     private final PasswordEncoder passwordEncoder;
+    private final AccessTokenDenylist accessTokenDenylist;
 
     public AuthServiceImpl(AuthenticationManager authenticationManager,
                            JwtService jwtService,
                            CustomUserDetailsService userDetailsService,
                            AppUserRepository appUserRepository,
                            RefreshTokenService refreshTokenService,
-                           PasswordEncoder passwordEncoder) {
+                           PasswordEncoder passwordEncoder,
+                           AccessTokenDenylist accessTokenDenylist) {
         this.authenticationManager = authenticationManager;
         this.jwtService = jwtService;
         this.userDetailsService = userDetailsService;
         this.appUserRepository = appUserRepository;
         this.refreshTokenService = refreshTokenService;
         this.passwordEncoder = passwordEncoder;
+        this.accessTokenDenylist = accessTokenDenylist;
     }
 
     /**
@@ -120,16 +128,36 @@ public class AuthServiceImpl implements AuthService {
     }
 
     @Override
-    public void logout(String refreshToken) {
+    public void logout(String refreshToken, String accessToken) {
         if (refreshToken != null) {
             refreshTokenService.logout(refreshToken);
         }
+        denyAccessToken(accessToken);
     }
 
     @Override
-    public int logoutAll(String userEmail) {
+    public int logoutAll(String userEmail, String accessToken) {
         AppUser user = appUserRepository.findByEmail(userEmail)
                 .orElseThrow(() -> new AuthenticationException("Unknown user"));
-        return refreshTokenService.revokeUserTokens(user.getId());
+        int revoked = refreshTokenService.revokeUserTokens(user.getId());
+        denyAccessToken(accessToken);
+        return revoked;
+    }
+
+    /**
+     * Puts the access token's id on the Redis deny-list until the token would expire, so
+     * it stops working now instead of in up to 15 minutes. Only a correctly signed,
+     * unexpired token is accepted here; anything else is ignored (logout stays a 200).
+     */
+    private void denyAccessToken(String accessToken) {
+        if (accessToken == null || accessToken.isBlank()) {
+            return;
+        }
+        try {
+            accessTokenDenylist.deny(jwtService.extractTokenId(accessToken),
+                    jwtService.remainingLifetime(accessToken));
+        } catch (RuntimeException e) {
+            log.debug("Logout ignored an invalid or expired access token: {}", e.getMessage());
+        }
     }
 }

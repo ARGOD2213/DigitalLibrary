@@ -68,11 +68,27 @@ keep working (`reuseInOneFamily_doesNotLogOutOtherDevices`). `/api/auth/logout-a
 exists for "I lost my phone" or a password change.
 
 **Logout - what about the access token?**
-It stays valid until it expires (max 15 minutes); that is the stateless JWT
-trade-off. Options if that is not acceptable: a Redis deny-list keyed by `jti` with
-TTL = remaining lifetime, or a per-user token version checked in the filter. Note
-that disabling an account *does* take effect immediately because the filter loads
-the user on each request and checks `isEnabled()`.
+It is revoked at once. Every access token carries a random `jti`. Logout (and
+logout-all) stores that `jti` in Redis as `jwt:denylist:<jti>` with TTL = the
+token's remaining lifetime, and `JwtAuthenticationFilter` treats a deny-listed token
+as invalid -> 401. The TTL means the list cleans itself: the key disappears exactly
+when the token would have expired anyway. `AccessTokenDenylistIntegrationTest`
+proves it against a real Redis. Disabling an account also takes effect immediately
+because the filter loads the user on each request and checks `isEnabled()`.
+
+**Redis is down. Fail open or fail closed for the deny-list?**
+Fail open by default: the token is accepted and a WARN is logged. Reasons: the
+access token lives at most 15 minutes, the refresh token is revoked in PostgreSQL
+(so the session cannot be extended), and the rest of the app is designed to keep
+working without Redis. Fail closed would log out every user during any Redis blip.
+The risk accepted: a token logged out during the outage works until it expires.
+`app.jwt.denylist.fail-closed=true` flips it for stricter deployments
+(`AccessTokenDenylistTest` covers both).
+
+**Does logout-all kill the other devices' access tokens too?**
+No. We only know the `jti` of the token used for the call. The other devices cannot
+refresh any more, so their access tokens die within 15 minutes. A per-user
+"tokens issued before X are invalid" timestamp would close that gap; not built.
 
 **Where do roles come from?**
 Not from the token. `JwtAuthenticationFilter` loads the user by email on each
@@ -331,7 +347,8 @@ go to a queue.
 
 - No real Stripe/Razorpay checkout-session creation; MOCK gateway is the demo path.
 - Checkout idempotency is opt-in (no key = new order each time); no `@Version` optimistic locking anywhere.
-- Access tokens are not individually revocable before expiry.
+- Logout-all deny-lists only the caller's access token; other devices' access tokens
+  live until expiry (max 15 min). The deny-list is skipped while Redis is down (fail-open).
 - Emails are sent after commit but with no retry: an SES failure after commit loses
   that email (no outbox table).
 - Open-in-view is left at Spring's default (enabled) to keep existing lazy-loading

@@ -22,9 +22,15 @@ public interface AuthService {
     /** Swaps a refresh token for a new access token + new refresh token (rotation). */
     TokenRefreshResponse refresh(String refreshToken);
 
-    /** Ends the session the refresh token belongs to; unknown or empty tokens are ignored. */
-    void logout(String refreshToken);
+    /**
+     * Ends the session the refresh token belongs to and deny-lists the caller's access
+     * token (if one was sent). Unknown, empty or invalid tokens are ignored.
+     */
+    void logout(String refreshToken, String accessToken);
 
-    /** Ends every session of the user; returns how many refresh tokens were revoked. */
-    int logoutAll(String userEmail);
+    /**
+     * Ends every session of the user (all refresh tokens) and deny-lists the access token
+     * used for this call; returns how many refresh tokens were revoked.
+     */
+    int logoutAll(String userEmail, String accessToken);
 }

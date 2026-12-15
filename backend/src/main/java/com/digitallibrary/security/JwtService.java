@@ -9,7 +9,9 @@ import org.springframework.stereotype.Service;
 
 import javax.crypto.SecretKey;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.Date;
+import java.util.UUID;
 
 @Service
 public class JwtService {
@@ -25,6 +27,9 @@ public class JwtService {
         Date expiresAt = new Date(now.getTime() + jwtExpirationMs);
 
         return Jwts.builder()
+                // jti = a random id per token. Logout puts this id on the Redis deny-list
+                // (AccessTokenDenylist), which is how one token is revoked before it expires.
+                .id(UUID.randomUUID().toString())
                 .subject(userDetails.getUsername())
                 .issuedAt(now)
                 .expiration(expiresAt)
@@ -34,6 +39,20 @@ public class JwtService {
 
     public String extractEmail(String token) {
         return extractClaims(token).getSubject();
+    }
+
+    /** The token's jti claim, or null for a token issued before ids were added. */
+    public String extractTokenId(String token) {
+        return extractClaims(token).getId();
+    }
+
+    /** Time left until the token expires (zero if it already has). Used as the deny-list TTL. */
+    public Duration remainingLifetime(String token) {
+        long millisLeft = extractClaims(token).getExpiration().getTime() - System.currentTimeMillis();
+        if (millisLeft <= 0) {
+            return Duration.ZERO;
+        }
+        return Duration.ofMillis(millisLeft);
     }
 
     public boolean isTokenValid(String token, UserDetails userDetails) {

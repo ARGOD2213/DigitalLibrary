@@ -18,10 +18,13 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
 
     private final JwtService jwtService;
     private final CustomUserDetailsService userDetailsService;
+    private final AccessTokenDenylist accessTokenDenylist;
 
-    public JwtAuthenticationFilter(JwtService jwtService, CustomUserDetailsService userDetailsService) {
+    public JwtAuthenticationFilter(JwtService jwtService, CustomUserDetailsService userDetailsService,
+                                   AccessTokenDenylist accessTokenDenylist) {
         this.jwtService = jwtService;
         this.userDetailsService = userDetailsService;
+        this.accessTokenDenylist = accessTokenDenylist;
     }
 
     @Override
@@ -37,6 +40,14 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
         try {
             String token = authHeader.substring("Bearer ".length());
             String email = jwtService.extractEmail(token);
+
+            // A logged-out token is treated like an invalid one: the request continues
+            // anonymous and protected endpoints answer 401.
+            if (accessTokenDenylist.isDenied(jwtService.extractTokenId(token))) {
+                logger.debug("Rejected JWT: token was logged out");
+                filterChain.doFilter(request, response);
+                return;
+            }
 
             if (email != null && SecurityContextHolder.getContext().getAuthentication() == null) {
                 UserDetails userDetails = userDetailsService.loadUserByUsername(email);

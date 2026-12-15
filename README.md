@@ -34,7 +34,7 @@ Short interview Q&A: [docs/INTERVIEW-NOTES.md](docs/INTERVIEW-NOTES.md).
 | AI | Spring AI + Google Gemini (admin only) | `POST /api/admin/ai/ask` |
 | Cloud | AWS S3 (pre-signed URLs), SES (email), SNS (SMS), all mockable | files and notifications |
 | Frontend | React 18, React Router 7, axios 1.22, MUI, nginx | single-page app (see 6.7) |
-| Tests | JUnit 5, MockMvc, Testcontainers (real PostgreSQL + Redis), AssertJ, JaCoCo; Jest (from react-scripts) | 115 backend tests, 7 frontend tests |
+| Tests | JUnit 5, MockMvc, Testcontainers (real PostgreSQL + Redis), AssertJ, JaCoCo; Jest (from react-scripts) | 125 backend tests, 7 frontend tests |
 | Delivery | Docker, docker compose, GitHub Actions | build, test, images |
 
 ---
@@ -128,6 +128,7 @@ backend/src/main/java/com/digitallibrary/
   security/
     JwtService.java                create / parse / validate HS256 tokens
     JwtAuthenticationFilter.java   Bearer token -> SecurityContext (user loaded from DB)
+    AccessTokenDenylist.java       Redis deny-list of logged-out access tokens (jti + TTL), fail-open by default
     CustomUserDetailsService.java  loads a user by email for Spring Security
   service/                         interfaces (what the app can do)
   service/impl/                    implementations (how): AuthServiceImpl, BookServiceImpl,
@@ -247,7 +248,7 @@ token on a protected endpoint gives `401`, and a valid token with the wrong role
 - **Flow:** `AuthController.login()` -> `AuthServiceImpl.login()` -> `AuthenticationManager.authenticate()` (uses `CustomUserDetailsService` + BCrypt) -> `JwtService.generateToken()` -> `RefreshTokenServiceImpl.createRefreshToken()` -> table `refresh_tokens`
   1. Spring Security loads the user by email and compares the BCrypt hash.
   2. Wrong password -> `BadCredentialsException` -> `401 "Invalid email or password"`. Unknown email gives the same message, so emails cannot be probed. Disabled account -> `401 "Account is disabled"`.
-  3. A JWT access token is signed (HS256, subject = email, no role inside).
+  3. A JWT access token is signed (HS256, subject = email, a random `jti` id, no role inside).
   4. A new refresh-token **family** starts: 32 random bytes, only the SHA-256 hash is stored.
 - **Concurrency:** two logins create two independent families (two sessions), which is fine.
 - **Failure:** DB down -> `500`; Redis down -> login still works (`RedisOutageIntegrationTest`).
@@ -270,16 +271,20 @@ token on a protected endpoint gives `401`, and a valid token with the wrong role
 
 #### `POST /api/auth/logout`
 - **Who:** Public; body optional. Audited as `USER_LOGOUT`.
-- **Request:** `{"refreshToken":"<raw token>"}`  **Response `200`:** always `"Session ended"`.
-- **Flow:** `AuthController.logout()` -> `AuthServiceImpl.logout()` -> `RefreshTokenServiceImpl.logout()` -> `RefreshTokenRepository.findByToken()` + `revokeFamily()` (reason `LOGOUT`)
-- **Idempotency:** calling it twice, or with an unknown token, still answers `200` (`logout_revokesFamily_andIsIdempotent`), so it cannot be used to test which tokens exist.
-- **Limit:** the access token stays valid until it expires (at most 15 minutes), the stateless JWT trade-off.
+- **Request:** header `Authorization: Bearer <access token>` (optional, the React app always sends it) + body `{"refreshToken":"<raw token>"}`  **Response `200`:** always `"Session ended"`.
+- **Flow:** `AuthController.logout()` -> `AuthServiceImpl.logout(refreshToken, accessToken)` -> `RefreshTokenServiceImpl.logout()` -> `RefreshTokenRepository.findByToken()` + `revokeFamily()` (reason `LOGOUT`) -> `AuthServiceImpl.denyAccessToken()` -> `AccessTokenDenylist.deny()` -> Redis key `jwt:denylist:<jti>`
+  1. The refresh-token family is revoked in PostgreSQL (the session cannot be renewed).
+  2. If a correctly signed, unexpired access token was sent, its `jti` is stored in Redis with **TTL = the token's remaining lifetime** (`JwtService.remainingLifetime()`), so Redis deletes the key exactly when the token would have expired anyway.
+  3. From the next request on, `JwtAuthenticationFilter` finds the `jti` in the deny-list and leaves the request anonymous -> protected endpoints answer `401` (`logout_revokesTheAccessTokenAtOnce`). Other devices of the same user keep working (`logout_doesNotAffectTheUsersOtherDevices`).
+- **Idempotency:** calling it twice, or with an unknown token, still answers `200` (`logout_revokesFamily_andIsIdempotent`), so it cannot be used to test which tokens exist. A forged or expired bearer token is ignored and nothing is stored (`logoutWithAForgedToken_isStill200_andStoresNothing`).
+- **Failure (Redis down):** see 6.1, "Access-token deny-list". Logout still answers `200` and the refresh token is still revoked; only the deny-list write is skipped (logged).
 
 #### `POST /api/auth/logout-all`
 - **Who:** Signed in (`@PreAuthorize("isAuthenticated()")`). Audited as `USER_LOGOUT_ALL`.
 - **Response `200`:** `"N session token(s) revoked"`.
-- **Flow:** `AuthController.logoutAll()` -> `AuthServiceImpl.logoutAll()` -> `RefreshTokenServiceImpl.revokeUserTokens()` -> `RefreshTokenRepository.revokeAllByUserId()` (one bulk UPDATE)
+- **Flow:** `AuthController.logoutAll()` -> `AuthServiceImpl.logoutAll(email, accessToken)` -> `RefreshTokenServiceImpl.revokeUserTokens()` -> `RefreshTokenRepository.revokeAllByUserId()` (one bulk UPDATE) -> `AccessTokenDenylist.deny()` for the access token used for this call (`logoutAll_revokesTheCallersAccessToken`)
 - **Use case:** lost phone or password change: every device must log in again.
+- **Limit:** only the caller's own access token is deny-listed (its `jti` is the only one we know). Access tokens already held by other devices cannot be refreshed any more, but each works until it expires (at most 15 minutes).
 
 ### 5.2 Catalog: `BookController` -> `BookServiceImpl`
 
@@ -361,8 +366,8 @@ token on a protected endpoint gives `401`, and a valid token with the wrong role
   2. Each entry is extracted to a temp folder. **Zip Slip guard:** an entry such as `../../etc/passwd` that resolves outside the temp folder is refused (`catalog/ZipProcessingServiceTest`).
   3. Cover and book file are uploaded to S3; `metadata.json` fills title, author, category, ISBN and price, with defaults (a bad price is ignored and logged).
   4. The temp folder is always deleted in `finally`.
-  4b. Both S3 uploads happen inside `uploadZipBundle()`'s transaction, so the same rollback cleanup applies: if the book insert fails, the cover and the book file are deleted from S3.
-  5. The book is created as **published**.
+  5. Both S3 uploads happen inside `uploadZipBundle()`'s transaction, so the same rollback cleanup applies: if the book insert fails, the cover and the book file are deleted from S3.
+  6. The book is created as **published**.
 - **Failure:** a corrupt archive or a Zip Slip attempt ends as `500` with the generic error message.
 
 ### 5.3 Reviews, favourites, reading history, recommendations: `LibraryEngagementController` -> `LibraryEngagementServiceImpl`
@@ -578,6 +583,7 @@ token on a protected endpoint gives `401`, and a valid token with the wrong role
 
 - **401 vs 403:** 401 = we do not know who you are (no, invalid, expired or forged token; disabled or deleted account), written by the authentication entry point. 403 = we know you, but you may not do this, written by the access-denied handler or thrown as `ForbiddenException`. `GlobalExceptionHandler` re-throws `AccessDeniedException` from `@PreAuthorize` so Spring Security can choose 401 for anonymous and 403 for signed-in callers.
 - **Tokens:** access JWT 15 minutes (HS256, subject = email, no role inside). Refresh token = random 256 bits, stored as SHA-256, rotated on every use, family revoked on reuse. Expired refresh tokens are purged nightly (`RefreshTokenServiceImpl.purgeExpired`, 03:30).
+- **Access-token deny-list (early revocation):** every access token has a random `jti`. Logout and logout-all store it in Redis (`AccessTokenDenylist`, key `jwt:denylist:<jti>`, TTL = remaining lifetime) and `JwtAuthenticationFilter` rejects a deny-listed token, so a logged-out token gets `401` at once instead of living up to 15 minutes. **Redis down = fail open (default):** `isDenied()` answers "not denied" and logs a WARN, so signed-in users keep working during a Redis outage (`RedisOutageIntegrationTest.signedInCallsStillWork_whenRedisIsDown`). Why: the token lives only 15 minutes, its refresh token is already revoked in PostgreSQL, and the rest of the app (cache, rate limiter) is also built to survive Redis outages; failing closed would log every user out whenever Redis blips. The cost: a token logged out during an outage works until it expires. Set `APP_JWT_DENYLIST_FAIL_CLOSED=true` to reject every bearer token while Redis is unreachable instead (`AccessTokenDenylistTest`).
 - **Passwords:** BCrypt. **CORS:** explicit origin allow-list (`APP_CORS_ALLOWED_ORIGINS`) with credentials, no wildcard. **CSRF:** disabled because the API is stateless and no cookie carries authentication.
 
 ### 6.2 Error handling
@@ -624,6 +630,7 @@ All settings live in `application.properties` and can be overridden with environ
 | `SPRING_DATASOURCE_URL` / `_USERNAME` / `_PASSWORD` | local PostgreSQL | database |
 | `APP_JWT_SECRET` | development value | HS256 key (32+ bytes); set a real one in production |
 | `APP_JWT_EXPIRATION_MS` / `APP_JWT_REFRESH_EXPIRATION_DAYS` | `900000` / `7` | token lifetimes |
+| `APP_JWT_DENYLIST_FAIL_CLOSED` | `false` | `true` = reject all bearer tokens while Redis is down (default: accept them, see 6.1) |
 | `SPRING_CACHE_TYPE`, `REDIS_HOST`, `REDIS_PORT` | `simple`, `localhost`, `6379` | cache and rate limiter |
 | `RATE_LIMIT_ENABLED`, `RATE_LIMIT_RPM`, `RATE_LIMIT_AUTH_RPM` | `true`, `60`, `10` | per-IP budgets |
 | `STRIPE_WEBHOOK_SECRET`, `RAZORPAY_WEBHOOK_SECRET`, `MOCK_WEBHOOK_SECRET` | empty, empty, development value | webhook HMAC secrets (empty = reject) |
@@ -707,7 +714,7 @@ These are local demo accounts only. Set `SEED_DEMO_DATA=false` anywhere real use
 cd backend
 mvn -B verify      # needs Docker: Testcontainers starts PostgreSQL 16 and Redis 7
 ```
-115 tests. Integration tests extend `BaseIntegrationTest`: one PostgreSQL and one Redis container per
+125 tests. Integration tests extend `BaseIntegrationTest`: one PostgreSQL and one Redis container per
 run, schema built by the real Flyway migrations and validated by Hibernate, and every test starts from
 truncated tables and an empty Redis. Real engines are used (not H2) because the behaviour under test
 depends on them: `FOR UPDATE`, unique and partial indexes, Lua scripts, TTLs. Coverage report:
@@ -716,6 +723,8 @@ depends on them: `FOR UPDATE`, unique and partial indexes, Lua scripts, TTLs. Co
 | Test class | What it proves |
 |---|---|
 | `auth/RefreshTokenRotationIntegrationTest` | rotation, reuse revokes the family, concurrent refresh, logout / logout-all, hashed storage |
+| `security/AccessTokenDenylistIntegrationTest` | tokens carry a unique `jti`; after logout / logout-all the same access token gets `401` while other devices still work; Redis key TTL = remaining lifetime; forged token on logout stores nothing |
+| `security/AccessTokenDenylistTest` | Redis down: fail-open accepts, fail-closed rejects, logout does not throw; TTL and skipped (expired / id-less) tokens |
 | `security/JwtAuthenticationIntegrationTest` | expired / forged / malformed / disabled-account JWT = 401; role read from the DB |
 | `security/AuthSecurityIntegrationTest`, `ai/AiControllerTest` | login 200 / 401; admin routes 401 vs 403 vs 200 |
 | `catalog/BookOwnershipIntegrationTest` | vendors edit only their own books, forbidden attempts audited, only admins delete, drafts hidden |
@@ -731,7 +740,7 @@ depends on them: `FOR UPDATE`, unique and partial indexes, Lua scripts, TTLs. Co
 | `otp/OtpServiceIntegrationTest` | single use, 3-attempt lock (also under parallel guesses), newest code only, 5 per hour |
 | `ratelimit/RateLimitFilterTest`, `web/ClientIpResolverTest` | 429 + Retry-After, stricter auth budget, health / webhook not limited, spoofed XFF ignored |
 | `ratelimit/RedisFallbackRateLimiterIntegrationTest` | Redis counter shared across instances; fallback still limits when Redis is down |
-| `resilience/RedisOutageIntegrationTest` | the app works with Redis down (catalog, login, health degraded) |
+| `resilience/RedisOutageIntegrationTest` | the app works with Redis down (catalog, login, signed-in calls, health degraded) |
 | `vendor/VendorOnboardingIntegrationTest` | onboarding flow, duplicate application 409, commission rate validation |
 | `engagement/EngagementIntegrationTest` | reviews and favourites basic flow |
 | `storage/S3UploadRollbackCleanupIntegrationTest` | real S3 code path with a mocked `S3Client`: book insert fails or the transaction rolls back -> the uploaded object is deleted; commit -> it is kept |
@@ -770,8 +779,10 @@ tools (`devDependencies`); nginx serves the compiled files.
 - **Checkout idempotency is opt-in.** A client that sends no `Idempotency-Key` gets a new order per
   call, and a retry with a used key is not compared with the first request's body.
 - **No optimistic locking (`@Version`).** Concurrent edits of the same book: last write wins.
-- **Access tokens cannot be revoked before expiry** (15 minutes). A Redis deny-list by token id would
-  fix it.
+- **Access-token revocation is per token.** Logout / logout-all deny-list only the token sent with
+  the call; other devices' access tokens live until expiry (max 15 minutes) after logout-all. While
+  Redis is down the deny-list is not checked (fail-open, configurable) and each authenticated request
+  waits for the Redis timeout (500 ms) because there is no "skip Redis for a while" switch here.
 - **Emails are sent after commit, but only once and in the request thread.** If SES fails after the
   commit, the email is lost (it is logged, not retried); a transactional outbox table would be needed
   for guaranteed delivery. The send also adds SES latency to the response. SMS OTPs are not deferred.

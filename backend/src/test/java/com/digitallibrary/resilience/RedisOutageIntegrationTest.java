@@ -80,6 +80,26 @@ class RedisOutageIntegrationTest {
                 .andExpect(status().isOk());
     }
 
+    /** The access-token deny-list fails open by default: signed-in calls keep working. */
+    @Test
+    void signedInCallsStillWork_whenRedisIsDown() throws Exception {
+        AppUser user = new AppUser("outage2", "outage2@example.com", passwordEncoder.encode("Test@1234"),
+                "Outage User", UserRole.ROLE_USER);
+        user.setStatus("ACTIVE");
+        appUserRepository.save(user);
+
+        String body = mockMvc.perform(post("/api/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"email\":\"outage2@example.com\",\"password\":\"Test@1234\"}"))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        int start = body.indexOf("\"token\":\"") + "\"token\":\"".length();
+        String accessToken = body.substring(start, body.indexOf('"', start));
+
+        mockMvc.perform(get("/api/payments/me").header("Authorization", "Bearer " + accessToken))
+                .andExpect(status().isOk());
+    }
+
     @Test
     void health_reportsDegraded_butStaysUp() throws Exception {
         mockMvc.perform(get("/api/health"))

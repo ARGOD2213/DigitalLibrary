@@ -11,9 +11,11 @@ import com.digitallibrary.dto.TokenRefreshResponse;
 import com.digitallibrary.dto.UserResponse;
 import com.digitallibrary.service.AuthService;
 import jakarta.validation.Valid;
+import org.springframework.http.HttpHeaders;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -55,16 +57,21 @@ public class AuthController {
     }
 
     /**
-     * Ends this device's session by revoking the refresh-token family. Always answers
-     * 200 so the endpoint cannot be used to probe which tokens exist. The short-lived
-     * access token stays valid until it expires (stateless JWT trade-off).
+     * Ends this device's session: revokes the refresh-token family and, if the call carries
+     * "Authorization: Bearer <access token>", deny-lists that access token in Redis so it
+     * stops working at once. Always answers 200 so the endpoint cannot be used to probe
+     * which tokens exist.
      */
     @PostMapping("/logout")
     @Audited(action = "USER_LOGOUT", entity = "User")
-    public ApiResponse<String> logout(@RequestBody(required = false) LogoutRequest request) {
+    public ApiResponse<String> logout(@RequestBody(required = false) LogoutRequest request,
+                                      @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false)
+                                      String authorization) {
+        String refreshToken = null;
         if (request != null) {
-            authService.logout(request.getRefreshToken());
+            refreshToken = request.getRefreshToken();
         }
+        authService.logout(refreshToken, bearerToken(authorization));
         return ApiResponse.success("Logout successful", "Session ended");
     }
 
@@ -72,8 +79,18 @@ public class AuthController {
     @PostMapping("/logout-all")
     @PreAuthorize("isAuthenticated()")
     @Audited(action = "USER_LOGOUT_ALL", entity = "User")
-    public ApiResponse<String> logoutAll(Principal principal) {
-        int revoked = authService.logoutAll(principal.getName());
+    public ApiResponse<String> logoutAll(Principal principal,
+                                         @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false)
+                                         String authorization) {
+        int revoked = authService.logoutAll(principal.getName(), bearerToken(authorization));
         return ApiResponse.success("All sessions ended", revoked + " session token(s) revoked");
+    }
+
+    /** "Bearer abc.def.ghi" -> "abc.def.ghi"; anything else -> null. */
+    private static String bearerToken(String authorizationHeader) {
+        if (authorizationHeader == null || !authorizationHeader.startsWith("Bearer ")) {
+            return null;
+        }
+        return authorizationHeader.substring("Bearer ".length());
     }
 }
