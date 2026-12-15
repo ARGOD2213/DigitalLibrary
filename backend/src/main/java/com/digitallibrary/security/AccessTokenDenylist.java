@@ -25,15 +25,21 @@ import java.time.Duration;
  * open is that a token logged out during the outage keeps working until it expires.
  * Deployments that prefer the opposite trade-off set {@code app.jwt.denylist.fail-closed=true}:
  * then every bearer token is rejected (401) while Redis is unreachable.
+ *
+ * <p>After a Redis failure the check is skipped for {@link #REDIS_BACKOFF_MILLIS} (same idea as
+ * RedisFallbackRateLimiter), so during an outage each request does not wait for a Redis timeout.
  */
 @Component
 public class AccessTokenDenylist {
 
     private static final Logger log = LoggerFactory.getLogger(AccessTokenDenylist.class);
     private static final String KEY_PREFIX = "jwt:denylist:";
+    static final long REDIS_BACKOFF_MILLIS = 30_000L;
 
     private final StringRedisTemplate redisTemplate;
     private final boolean failClosed;
+    /** Until this time (epoch millis) Redis is assumed down and not asked. */
+    private volatile long redisRetryAt = 0L;
 
     public AccessTokenDenylist(StringRedisTemplate redisTemplate,
                                @Value("${app.jwt.denylist.fail-closed:false}") boolean failClosed) {
@@ -60,15 +66,21 @@ public class AccessTokenDenylist {
         if (tokenId == null) {
             return false;
         }
+        if (System.currentTimeMillis() < redisRetryAt) {
+            return answerWhileRedisIsDown();
+        }
         try {
             return Boolean.TRUE.equals(redisTemplate.hasKey(KEY_PREFIX + tokenId));
         } catch (RuntimeException e) {
-            if (failClosed) {
-                log.warn("Redis unavailable, rejecting access token {} (fail-closed)", tokenId);
-                return true;
-            }
-            log.warn("Redis unavailable, cannot check the deny-list for token {} (fail-open)", tokenId);
-            return false;
+            redisRetryAt = System.currentTimeMillis() + REDIS_BACKOFF_MILLIS;
+            log.warn("Redis unavailable ({}); deny-list check is {} for the next {} ms",
+                    e.getClass().getSimpleName(), failClosed ? "rejecting tokens" : "skipped", REDIS_BACKOFF_MILLIS);
+            return answerWhileRedisIsDown();
         }
+    }
+
+    /** fail-closed: treat every token as denied (401). fail-open: treat none as denied. */
+    private boolean answerWhileRedisIsDown() {
+        return failClosed;
     }
 }

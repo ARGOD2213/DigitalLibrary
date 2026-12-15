@@ -15,6 +15,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -35,6 +36,19 @@ class AccessTokenDenylistTest {
         when(redis.hasKey(anyString())).thenThrow(new RedisConnectionFailureException("down"));
 
         assertThat(new AccessTokenDenylist(redis, true).isDenied("some-jti")).isTrue();
+    }
+
+    @Test
+    void afterARedisFailure_redisIsNotAskedAgainForAWhile() {
+        when(redis.hasKey(anyString())).thenThrow(new RedisConnectionFailureException("down"));
+        AccessTokenDenylist denylist = new AccessTokenDenylist(redis, false);
+
+        denylist.isDenied("first");
+        denylist.isDenied("second");
+        denylist.isDenied("third");
+
+        // Only the first call waited for Redis; the next ones answer at once (no timeout per request).
+        verify(redis, times(1)).hasKey(anyString());
     }
 
     @SuppressWarnings("unchecked")
