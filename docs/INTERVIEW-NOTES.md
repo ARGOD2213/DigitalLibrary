@@ -176,6 +176,19 @@ The listener logs it and swallows the exception, so the user still gets a 200 fo
 order that exists. The email is lost; guaranteed delivery would need an outbox table
 plus a retrying sender. That is a known limit.
 
+**The file is uploaded to S3 but the book insert fails. Orphan file?**
+No. S3 is not part of the database transaction, so we compensate: after each
+successful `putObject`, `AwsS3ServiceImpl.deleteIfTransactionRollsBack()` registers a
+`TransactionSynchronization` whose `afterCompletion` deletes the object when the
+transaction ROLLED BACK. Commit -> nothing happens. Covers single uploads and both
+files of a ZIP bundle. `S3UploadRollbackCleanupIntegrationTest` proves it with a
+mocked `S3Client`. Limit: if the process crashes between upload and commit, the
+callback never runs; a periodic orphan sweep would be the backstop.
+
+**Why not upload after the commit instead?**
+Then a failed upload would leave a book row pointing to a file that does not exist,
+which users would see. A short-lived extra object that we delete is the smaller harm.
+
 ## Caching
 
 **What is cached and how is it invalidated?**

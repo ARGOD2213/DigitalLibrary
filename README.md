@@ -34,7 +34,7 @@ Short interview Q&A: [docs/INTERVIEW-NOTES.md](docs/INTERVIEW-NOTES.md).
 | AI | Spring AI + Google Gemini (admin only) | `POST /api/admin/ai/ask` |
 | Cloud | AWS S3 (pre-signed URLs), SES (email), SNS (SMS), all mockable | files and notifications |
 | Frontend | React 18, React Router 7, axios 1.22, MUI, nginx | single-page app (see 6.7) |
-| Tests | JUnit 5, MockMvc, Testcontainers (real PostgreSQL + Redis), AssertJ, JaCoCo; Jest (from react-scripts) | 112 backend tests, 7 frontend tests |
+| Tests | JUnit 5, MockMvc, Testcontainers (real PostgreSQL + Redis), AssertJ, JaCoCo; Jest (from react-scripts) | 115 backend tests, 7 frontend tests |
 | Delivery | Docker, docker compose, GitHub Actions | build, test, images |
 
 ---
@@ -351,7 +351,8 @@ token on a protected endpoint gives `401`, and a valid token with the wrong role
 - **Flow:** `BookController.uploadContent()` -> `BookServiceImpl.uploadPartnerContent()` -> `checkDuplicateIsbn()` -> `FileStorageService.store()` (`S3FileStorageService`, `@Primary`) -> `BookRepository.save()`; `@CacheEvict`
   1. The ISBN is checked **before** the file is stored, so a duplicate does not leave an orphan upload.
   2. The file goes to S3 under `books/<uuid>.<ext>` (only logged in mock mode).
-- **Failure:** S3 error -> `RuntimeException` -> `500`. The DB transaction rolls back, but an object already uploaded to S3 is not deleted (no compensation). Oversized file -> `413`.
+  3. **Orphan cleanup:** right after a successful `putObject`, `AwsS3ServiceImpl.deleteIfTransactionRollsBack()` registers a `TransactionSynchronization` on the running transaction. Its `afterCompletion(status)` deletes the object again when `status == STATUS_ROLLED_BACK`; on commit it does nothing.
+- **Failure:** S3 upload error -> `RuntimeException` -> `500`, nothing was stored. The book insert fails after the upload (constraint error, any exception) -> the transaction rolls back and the uploaded object is deleted (`storage/S3UploadRollbackCleanupIntegrationTest`). Oversized file -> `413`.
 
 #### `POST /api/books/upload/zip` (multipart)
 - **Who:** Vendor/Admin. **Part:** `file` = a `.zip` with `metadata.json`, a cover image and a book file (pdf / epub / mobi / txt).
@@ -360,6 +361,7 @@ token on a protected endpoint gives `401`, and a valid token with the wrong role
   2. Each entry is extracted to a temp folder. **Zip Slip guard:** an entry such as `../../etc/passwd` that resolves outside the temp folder is refused (`catalog/ZipProcessingServiceTest`).
   3. Cover and book file are uploaded to S3; `metadata.json` fills title, author, category, ISBN and price, with defaults (a bad price is ignored and logged).
   4. The temp folder is always deleted in `finally`.
+  4b. Both S3 uploads happen inside `uploadZipBundle()`'s transaction, so the same rollback cleanup applies: if the book insert fails, the cover and the book file are deleted from S3.
   5. The book is created as **published**.
 - **Failure:** a corrupt archive or a Zip Slip attempt ends as `500` with the generic error message.
 
@@ -705,7 +707,7 @@ These are local demo accounts only. Set `SEED_DEMO_DATA=false` anywhere real use
 cd backend
 mvn -B verify      # needs Docker: Testcontainers starts PostgreSQL 16 and Redis 7
 ```
-112 tests. Integration tests extend `BaseIntegrationTest`: one PostgreSQL and one Redis container per
+115 tests. Integration tests extend `BaseIntegrationTest`: one PostgreSQL and one Redis container per
 run, schema built by the real Flyway migrations and validated by Hibernate, and every test starts from
 truncated tables and an empty Redis. Real engines are used (not H2) because the behaviour under test
 depends on them: `FOR UPDATE`, unique and partial indexes, Lua scripts, TTLs. Coverage report:
@@ -732,6 +734,7 @@ depends on them: `FOR UPDATE`, unique and partial indexes, Lua scripts, TTLs. Co
 | `resilience/RedisOutageIntegrationTest` | the app works with Redis down (catalog, login, health degraded) |
 | `vendor/VendorOnboardingIntegrationTest` | onboarding flow, duplicate application 409, commission rate validation |
 | `engagement/EngagementIntegrationTest` | reviews and favourites basic flow |
+| `storage/S3UploadRollbackCleanupIntegrationTest` | real S3 code path with a mocked `S3Client`: book insert fails or the transaction rolls back -> the uploaded object is deleted; commit -> it is kept |
 | `notification/EmailAfterCommitIntegrationTest` | checkout rolled back -> no email; committed -> exactly one email; an SES error after commit does not fail the request |
 
 Frontend tests (Jest + jsdom, the runner that ships with `react-scripts`; no extra test library):
@@ -772,7 +775,10 @@ tools (`devDependencies`); nginx serves the compiled files.
 - **Emails are sent after commit, but only once and in the request thread.** If SES fails after the
   commit, the email is lost (it is logged, not retried); a transactional outbox table would be needed
   for guaranteed delivery. The send also adds SES latency to the response. SMS OTPs are not deferred.
-- **Uploaded S3 objects are not cleaned up** if the database transaction rolls back afterwards.
+- **S3 cleanup is best effort.** An upload is deleted when its transaction rolls back, but if the JVM
+  dies between the upload and the commit, or the S3 delete itself fails (logged), the object stays.
+  A periodic sweep of keys with no `books` row would catch those; it is not implemented. The local
+  storage (`LocalFileStorageService`) has no rollback cleanup.
 - **Mock S3 mode** (and a failed real presign) returns a placeholder URL
   `http://localhost:8000/api/files/download?key=...` that does not serve the file.
 - **Commission status stays PENDING:** there is no vendor payout flow. The vendor rejection reason is

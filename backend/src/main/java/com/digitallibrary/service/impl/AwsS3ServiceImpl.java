@@ -5,6 +5,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.multipart.MultipartFile;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3Client;
@@ -63,6 +65,7 @@ public class AwsS3ServiceImpl implements AwsS3Service {
 
             s3Client.putObject(putObjectRequest, RequestBody.fromInputStream(inputStream, file.getSize()));
             log.info("Successfully uploaded file {} to S3 bucket {} key {}", originalFilename, bucketName, s3Key);
+            deleteIfTransactionRollsBack(s3Key);
             return s3Key;
         } catch (Exception e) {
             log.error("Failed to upload file {} to S3 bucket {}", originalFilename, bucketName, e);
@@ -86,11 +89,37 @@ public class AwsS3ServiceImpl implements AwsS3Service {
 
             s3Client.putObject(putObjectRequest, RequestBody.fromFile(file));
             log.info("Successfully uploaded File {} to S3 bucket {} key {}", file.getName(), bucketName, s3Key);
+            deleteIfTransactionRollsBack(s3Key);
             return s3Key;
         } catch (Exception e) {
             log.error("Failed to upload File {} to S3 bucket {}", file.getName(), bucketName, e);
             throw new RuntimeException("S3 File Upload Failed: " + e.getMessage(), e);
         }
+    }
+
+    /**
+     * S3 is not part of the database transaction. The upload happens first, then the
+     * caller saves the book row. If that save fails (duplicate ISBN, constraint error,
+     * any exception) the row is rolled back but the S3 object would stay forever.
+     *
+     * <p>So when an upload runs inside a transaction, we register a callback on it:
+     * after the transaction finishes, if it ROLLED BACK, delete the object we just
+     * uploaded. On commit nothing happens. Outside a transaction there is nothing to
+     * undo, so nothing is registered.
+     */
+    private void deleteIfTransactionRollsBack(String s3Key) {
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            return;
+        }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCompletion(int status) {
+                if (status == STATUS_ROLLED_BACK) {
+                    log.warn("Transaction rolled back after uploading {}; deleting the orphaned S3 object", s3Key);
+                    deleteFile(s3Key);
+                }
+            }
+        });
     }
 
     @Override
