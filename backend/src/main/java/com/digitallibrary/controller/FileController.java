@@ -24,7 +24,12 @@ public class FileController {
 
     @GetMapping("/{fileName}")
     public ResponseEntity<Resource> getFile(@PathVariable String fileName) throws MalformedURLException {
-        Path filePath = localFileStorageService.getStoragePath().resolve(fileName).normalize();
+        Path root = localFileStorageService.getStoragePath();
+        Path filePath = root.resolve(fileName).normalize();
+        // Path-traversal guard: never serve anything outside the storage folder.
+        if (!filePath.startsWith(root) || filePath.equals(root) || !java.nio.file.Files.isRegularFile(filePath)) {
+            return ResponseEntity.notFound().build();
+        }
         Resource resource = new UrlResource(filePath.toUri());
         if (!resource.exists()) {
             return ResponseEntity.notFound().build();

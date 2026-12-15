@@ -52,8 +52,8 @@ public class BookController {
 
     @GetMapping("/{id}/access-url")
     @PreAuthorize("isAuthenticated()")
-    public ResponseEntity<ApiResponse<String>> getPresignedAccessUrl(@PathVariable Long id) {
-        String accessUrl = bookService.getPresignedAccessUrl(id);
+    public ResponseEntity<ApiResponse<String>> getPresignedAccessUrl(@PathVariable Long id, Principal principal) {
+        String accessUrl = bookService.getPresignedAccessUrl(id, principal.getName());
         return ResponseEntity.ok(ApiResponse.success("Pre-signed URL generated successfully", accessUrl));
     }
 

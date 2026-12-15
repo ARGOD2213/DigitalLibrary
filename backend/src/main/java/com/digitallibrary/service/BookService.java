@@ -16,5 +16,5 @@ public interface BookService {
     BookResponse unpublishBook(Long id, String actorEmail);
     BookResponse uploadPartnerContent(BookRequest bookRequest, MultipartFile file, String uploaderEmail);
     BookResponse uploadZipBundle(MultipartFile zipFile, String uploaderEmail);
-    String getPresignedAccessUrl(Long bookId);
+    String getPresignedAccessUrl(Long bookId, String actorEmail);
 }

@@ -46,6 +46,8 @@ public class BookServiceImpl implements BookService {
     private final ZipProcessingService zipProcessingService;
     private final AwsS3Service awsS3Service;
     private final VendorProfileRepository vendorProfileRepository;
+    private final com.digitallibrary.repository.OrderRepository orderRepository;
+    private final com.digitallibrary.repository.UserSubscriptionRepository userSubscriptionRepository;
 
     /** Cache of public catalog pages; every write below evicts it. */
     public static final String CATALOG_CACHE = "bookCatalog";
@@ -55,8 +57,12 @@ public class BookServiceImpl implements BookService {
                            FileStorageService fileStorageService,
                            ZipProcessingService zipProcessingService,
                            AwsS3Service awsS3Service,
-                           VendorProfileRepository vendorProfileRepository) {
+                           VendorProfileRepository vendorProfileRepository,
+                           com.digitallibrary.repository.OrderRepository orderRepository,
+                           com.digitallibrary.repository.UserSubscriptionRepository userSubscriptionRepository) {
         this.vendorProfileRepository = vendorProfileRepository;
+        this.orderRepository = orderRepository;
+        this.userSubscriptionRepository = userSubscriptionRepository;
         this.bookRepository = bookRepository;
         this.appUserRepository = appUserRepository;
         this.fileStorageService = fileStorageService;
@@ -215,14 +221,37 @@ public class BookServiceImpl implements BookService {
         return BookResponse.fromEntity(savedBook);
     }
 
+    /**
+     * Short-lived pre-signed S3 URL, issued only to callers entitled to the content:
+     * free books, admins, the book's owner, buyers with a PAID order containing the
+     * book, or readers with an active subscription.
+     */
     @Override
-    public String getPresignedAccessUrl(Long bookId) {
+    @Transactional(readOnly = true)
+    public String getPresignedAccessUrl(Long bookId, String actorEmail) {
         Book book = findBookOrThrow(bookId);
+        AppUser actor = findActor(actorEmail);
+        if (!isEntitled(book, actor)) {
+            throw new ForbiddenException("Purchase or subscribe to read this book");
+        }
         String fileKey = book.getFileName();
         if (fileKey == null || fileKey.isBlank()) {
             throw new ResourceNotFoundException("Book has no attached digital file key");
         }
-        return awsS3Service.generatePresignedUrl(fileKey, 2880); // 48-hour pre-signed URL
+        return awsS3Service.generatePresignedUrl(fileKey, PRESIGNED_URL_MINUTES);
+    }
+
+    private static final int PRESIGNED_URL_MINUTES = 60;
+
+    private boolean isEntitled(Book book, AppUser actor) {
+        if (book.isFree() || book.getPrice() == null || book.getPrice().signum() == 0) {
+            return true;
+        }
+        if (actor.getRole() == UserRole.ROLE_ADMIN || actor.getId().equals(book.getUploadedByUserId())) {
+            return true;
+        }
+        return orderRepository.hasPaidFor(actor.getId(), book.getId())
+                || userSubscriptionRepository.findByUserIdAndStatus(actor.getId(), "ACTIVE").isPresent();
     }
 
     private AppUser findActor(String email) {
