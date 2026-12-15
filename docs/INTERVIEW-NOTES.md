@@ -207,8 +207,14 @@ all were compared. `verifyOtp` now loads the code with `findValidOtpsForUpdate`
 (`SELECT ... FOR UPDATE`), so guesses run one after another and only three are checked
 (`parallelWrongGuesses_cannotGetMoreThanThreeTries`).
 
-**Where is there still a race?**
-Checkout has no idempotency key (double click = two orders); see the README's known limits.
+**The user double-clicks "Buy". Two orders?**
+Not when the client sends an `Idempotency-Key` header (the React app creates one per
+purchase attempt). `initiateCheckout` first looks for this user's payment with that
+key and returns it. Two requests at the same instant both miss the lookup, so the
+payment row is inserted early with `saveAndFlush`; the second one hits the partial
+unique index `UNIQUE(user_id, idempotency_key)`, its whole transaction rolls back and
+it answers 409 (`parallelDoubleClicksWithOneKey_chargeOnce`). Without a key, each call
+is still a new order; that is the documented opt-in limit.
 
 ## Rate limiting
 
@@ -254,7 +260,8 @@ go to a queue.
 ## Database and migrations
 
 - Flyway owns the schema (`V1__init_schema.sql`, `V2__refresh_token_families.sql`,
-  `V3__duplicate_guards.sql`, `V4__unique_book_isbn.sql`);
+  `V3__duplicate_guards.sql`, `V4__unique_book_isbn.sql`,
+  `V5__checkout_idempotency_key.sql`);
   Hibernate runs with `ddl-auto=validate`. Tests run the real migrations on
   PostgreSQL 16, so entity/migration drift fails the build.
 - V2 deletes existing refresh tokens because they were stored in plaintext without a
@@ -280,7 +287,7 @@ go to a queue.
 ## Known gaps (honest answers)
 
 - No real Stripe/Razorpay checkout-session creation; MOCK gateway is the demo path.
-- Checkout has no idempotency key; no `@Version` optimistic locking anywhere.
+- Checkout idempotency is opt-in (no key = new order each time); no `@Version` optimistic locking anywhere.
 - Access tokens are not individually revocable before expiry.
 - Notification emails are sent inside transactions (fine for the mock, should be
   after-commit with SES).
