@@ -14,13 +14,16 @@ import java.util.Optional;
 @Repository
 public interface BookRepository extends JpaRepository<Book, Long> {
 
-    // Active (non-deleted) published books
+    /** Public catalog: published books that are not soft-deleted. */
     Page<Book> findByDeletedAtIsNullAndPublishedTrue(Pageable pageable);
 
-    // Active book by id
+    /** Any book that is not soft-deleted (drafts included; callers check visibility). */
     Optional<Book> findByIdAndDeletedAtIsNull(Long id);
 
-    /** Atomic in-database increment: no lost updates when many readers open the same book. */
+    /**
+     * Atomic in-database increment ("view_count = view_count + 1"): no lost updates when
+     * many readers open the same book at once, unlike read-modify-write in Java.
+     */
     @Modifying
     @Query("UPDATE Book b SET b.viewCount = b.viewCount + 1 WHERE b.id = :id")
     int incrementViewCount(@Param("id") Long id);
@@ -30,44 +33,28 @@ public interface BookRepository extends JpaRepository<Book, Long> {
     @Query("UPDATE Book b SET b.totalSales = b.totalSales + 1 WHERE b.id = :id")
     int incrementTotalSales(@Param("id") Long id);
 
-    // Backward-compatible search delegate
-    default Page<Book> findByTitleContainingIgnoreCaseOrAuthorContainingIgnoreCase(String title, String author, Pageable pageable) {
-        return searchBooks(title, pageable);
-    }
-
-    // Full text search across title, author, category, isbn - only non-deleted
-    @Query("SELECT b FROM Book b WHERE b.deletedAt IS NULL AND " +
-           "(LOWER(b.title) LIKE LOWER(CONCAT('%', :keyword, '%')) OR " +
-           " LOWER(b.authorName) LIKE LOWER(CONCAT('%', :keyword, '%')) OR " +
-           " LOWER(b.categoryName) LIKE LOWER(CONCAT('%', :keyword, '%')) OR " +
-           " LOWER(b.isbn) LIKE LOWER(CONCAT('%', :keyword, '%')) OR " +
-           " LOWER(b.tags) LIKE LOWER(CONCAT('%', :keyword, '%')))")
+    /** Case-insensitive LIKE search over title, author, category, ISBN and tags (non-deleted only). */
+    @Query("SELECT b FROM Book b WHERE b.deletedAt IS NULL AND "
+            + "(LOWER(b.title) LIKE LOWER(CONCAT('%', :keyword, '%')) OR "
+            + " LOWER(b.authorName) LIKE LOWER(CONCAT('%', :keyword, '%')) OR "
+            + " LOWER(b.categoryName) LIKE LOWER(CONCAT('%', :keyword, '%')) OR "
+            + " LOWER(b.isbn) LIKE LOWER(CONCAT('%', :keyword, '%')) OR "
+            + " LOWER(b.tags) LIKE LOWER(CONCAT('%', :keyword, '%')))")
     Page<Book> searchBooks(@Param("keyword") String keyword, Pageable pageable);
 
-    // Popular books by total sales
+    /** Best sellers, used as the recommendation fallback. */
     @Query("SELECT b FROM Book b WHERE b.deletedAt IS NULL AND b.published = true ORDER BY b.totalSales DESC")
     Page<Book> findPopularBooks(Pageable pageable);
 
-    // Latest books
-    @Query("SELECT b FROM Book b WHERE b.deletedAt IS NULL AND b.published = true ORDER BY b.createdAt DESC")
-    Page<Book> findLatestBooks(Pageable pageable);
-
-    // Free books
-    @Query("SELECT b FROM Book b WHERE b.deletedAt IS NULL AND b.published = true AND b.free = true")
-    Page<Book> findFreeBooks(Pageable pageable);
-
-    // Books by vendor's user email
+    /** A vendor's own catalog (drafts included), for GET /api/vendors/me/books. */
     Page<Book> findByVendorProfileUserEmailAndDeletedAtIsNull(String email, Pageable pageable);
-    
-    // Books uploaded by a specific user
-    Page<Book> findByUploadedByUserIdAndDeletedAtIsNull(Long userId, Pageable pageable);
 
     Optional<Book> findByIsbn(String isbn);
 
     boolean existsByIsbn(String isbn);
 
-    // Recommendations: books in a given category ordered by average rating
-    @Query("SELECT b FROM Book b WHERE b.deletedAt IS NULL AND b.published = true AND LOWER(b.categoryName) = LOWER(:category) ORDER BY b.averageRating DESC NULLS LAST")
+    /** Recommendations: published books in one category, best rated first. */
+    @Query("SELECT b FROM Book b WHERE b.deletedAt IS NULL AND b.published = true "
+            + "AND LOWER(b.categoryName) = LOWER(:category) ORDER BY b.averageRating DESC NULLS LAST")
     Page<Book> findRecommendedByCategory(@Param("category") String category, Pageable pageable);
 }
-

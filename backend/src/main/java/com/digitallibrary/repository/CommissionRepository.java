@@ -8,6 +8,5 @@ import org.springframework.stereotype.Repository;
 
 @Repository
 public interface CommissionRepository extends JpaRepository<Commission, Long> {
-    Page<Commission> findByVendorProfileId(Long vendorProfileId, Pageable pageable);
     Page<Commission> findByVendorProfileUserEmail(String email, Pageable pageable);
 }
