@@ -251,7 +251,9 @@ public class BookServiceImpl implements BookService {
             return true;
         }
         return orderRepository.hasPaidFor(actor.getId(), book.getId())
-                || userSubscriptionRepository.findByUserIdAndStatus(actor.getId(), "ACTIVE").isPresent();
+                || userSubscriptionRepository.findByUserIdAndStatus(actor.getId(), "ACTIVE")
+                        .filter(sub -> sub.getEndDate() != null && sub.getEndDate().isAfter(LocalDateTime.now()))
+                        .isPresent();
     }
 
     private AppUser findActor(String email) {

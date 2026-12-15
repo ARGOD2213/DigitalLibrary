@@ -64,6 +64,9 @@ public class SubscriptionServiceImpl implements SubscriptionService {
         return SubscriptionPlanResponse.fromEntity(savedPlan);
     }
 
+    @org.springframework.beans.factory.annotation.Value("${app.payment.mock-gateway-enabled:true}")
+    private boolean mockGatewayEnabled;
+
     @Override
     @Transactional
     public UserSubscriptionResponse subscribeUser(String userEmail, Long planId) {
@@ -72,6 +75,11 @@ public class SubscriptionServiceImpl implements SubscriptionService {
 
         SubscriptionPlan plan = planRepository.findById(planId)
                 .orElseThrow(() -> new ResourceNotFoundException("Subscription plan not found"));
+        // Paid plans are activated without a real payment step (demo flow, like the MOCK
+        // gateway); when the mock gateway is switched off they cannot be self-granted.
+        if (!mockGatewayEnabled && plan.getPrice() != null && plan.getPrice().signum() > 0) {
+            throw new IllegalArgumentException("Paid subscriptions require a configured payment gateway");
+        }
 
         // Disable existing active subscriptions
         Optional<UserSubscription> existingActive = userSubscriptionRepository.findByUserIdAndStatus(user.getId(), "ACTIVE");
