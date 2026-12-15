@@ -9,6 +9,7 @@ This README is a **knowledge-transfer document**. Read it once from top to botto
 able to take any endpoint, find its controller, service and table, and explain what happens when two
 requests race, when Redis is down, or when a token is stolen.
 Short interview Q&A: [docs/INTERVIEW-NOTES.md](docs/INTERVIEW-NOTES.md).
+Common interview questions answered from this code, with exact class and test names: [docs/INTERVIEW-QA.md](docs/INTERVIEW-QA.md).
 
 **Contents**
 1. [What it does and the tech stack](#1-tech-stack)
