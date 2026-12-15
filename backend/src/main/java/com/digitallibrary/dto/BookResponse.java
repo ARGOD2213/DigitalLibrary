@@ -39,6 +39,8 @@ public class BookResponse implements Serializable {
     private int viewCount;
     private LocalDateTime createdAt;
     private LocalDateTime updatedAt;
+    /** Send this back as BookRequest.version on PUT so a stale edit is rejected with 409. */
+    private Long version;
 
     public BookResponse() {}
 
@@ -70,10 +72,14 @@ public class BookResponse implements Serializable {
         response.setViewCount(book.getViewCount());
         response.setCreatedAt(book.getCreatedAt());
         response.setUpdatedAt(book.getUpdatedAt());
+        response.setVersion(book.getVersion());
         return response;
     }
 
     // Getters and Setters
+    public Long getVersion() { return version; }
+    public void setVersion(Long version) { this.version = version; }
+
     public Long getId() { return id; }
     public void setId(Long id) { this.id = id; }
 

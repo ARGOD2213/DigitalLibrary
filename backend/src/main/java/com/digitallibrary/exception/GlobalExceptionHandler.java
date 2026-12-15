@@ -111,7 +111,19 @@ public class GlobalExceptionHandler {
         return error(HttpStatus.NOT_FOUND, "Not found");
     }
 
-    @ExceptionHandler({DataIntegrityViolationException.class, ObjectOptimisticLockingFailureException.class})
+    /**
+     * Optimistic lock failure: someone else saved this row after the client read it
+     * (stale BookRequest.version, or a concurrent UPDATE that the @Version column caught).
+     * 409 tells the client to reload, re-apply its edit and try again.
+     */
+    @ExceptionHandler(ObjectOptimisticLockingFailureException.class)
+    public ResponseEntity<ApiResponse<Void>> handleOptimisticLock(ObjectOptimisticLockingFailureException ex) {
+        log.info("Stale update rejected: {}", ex.getMessage());
+        return error(HttpStatus.CONFLICT,
+                "This record was changed by someone else since you loaded it. Reload it and try again.");
+    }
+
+    @ExceptionHandler(DataIntegrityViolationException.class)
     public ResponseEntity<ApiResponse<Void>> handleConflict(Exception ex) {
         log.info("Conflict: {}", ex.getMessage());
         return error(HttpStatus.CONFLICT, "The request conflicts with the current state of the resource");

@@ -41,7 +41,16 @@ public class BookRequest {
     private String tags;
     private String coverImageUrl;
 
+    /**
+     * Only used by PUT /api/books/{id}: the version the client last read (from BookResponse.version).
+     * If the book changed since then, the update is rejected with 409. Null = no check.
+     */
+    private Long version;
+
     public BookRequest() {}
+
+    public Long getVersion() { return version; }
+    public void setVersion(Long version) { this.version = version; }
 
     // Getters and Setters
     public String getTitle() { return title; }

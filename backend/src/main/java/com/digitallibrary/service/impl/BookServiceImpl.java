@@ -27,6 +27,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
+import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.domain.Sort;
 import org.springframework.cache.annotation.CacheEvict;
@@ -193,10 +194,26 @@ public class BookServiceImpl implements BookService {
     public BookResponse updateBook(Long id, BookRequest bookRequest, String actorEmail) {
         Book existingBook = findBookOrThrow(id);
         assertCanModify(existingBook, findActor(actorEmail));
+        rejectStaleVersion(existingBook, bookRequest.getVersion());
         checkDuplicateIsbn(bookRequest.getIsbn(), id);
 
         applyEditableFields(existingBook, bookRequest);
-        return BookResponse.fromEntity(bookRepository.save(existingBook));
+        // saveAndFlush (not save): the UPDATE runs now, so the @Version check happens inside
+        // this method and the response carries the new version number.
+        return BookResponse.fromEntity(bookRepository.saveAndFlush(existingBook));
+    }
+
+    /**
+     * Lost-update guard for "two vendors edit the same book": the client sends the version it
+     * read. If someone saved the book since then, the numbers differ and we refuse with 409
+     * instead of silently overwriting their change. The @Version column on Book then covers the
+     * small window between this check and our own UPDATE. A null version skips the check
+     * (older clients), which means last write wins for them.
+     */
+    private void rejectStaleVersion(Book book, Long clientVersion) {
+        if (clientVersion != null && !clientVersion.equals(book.getVersion())) {
+            throw new ObjectOptimisticLockingFailureException(Book.class, book.getId());
+        }
     }
 
     @Override

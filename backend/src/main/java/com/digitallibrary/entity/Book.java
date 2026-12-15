@@ -122,6 +122,17 @@ public class Book {
     @Column(name = "deleted_at")
     private LocalDateTime deletedAt;
 
+    /**
+     * Optimistic lock. Hibernate adds "WHERE version = ?" to every UPDATE of this row and
+     * bumps the number; if another transaction changed the row first, 0 rows match and
+     * Hibernate throws ObjectOptimisticLockingFailureException (mapped to 409).
+     * The bulk counter queries in BookRepository do not touch it, so views and sales
+     * never cause a conflict.
+     */
+    @Version
+    @Column(nullable = false)
+    private Long version = 0L;
+
     public Book() {
     }
 
@@ -255,4 +266,7 @@ public class Book {
 
     public LocalDateTime getDeletedAt() { return deletedAt; }
     public void setDeletedAt(LocalDateTime deletedAt) { this.deletedAt = deletedAt; }
+
+    public Long getVersion() { return version; }
+    public void setVersion(Long version) { this.version = version; }
 }
