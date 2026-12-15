@@ -45,6 +45,10 @@ public class Payment {
     @Column(name = "raw_response", columnDefinition = "TEXT")
     private String rawResponse;
 
+    /** Client's Idempotency-Key for checkout; unique per user (uk_payments_user_idempotency_key, V5). */
+    @Column(name = "idempotency_key", length = 100)
+    private String idempotencyKey;
+
     @Column(name = "created_at", nullable = false, updatable = false)
     private LocalDateTime createdAt;
 
@@ -97,6 +101,8 @@ public class Payment {
 
     public String getRawResponse() { return rawResponse; }
     public void setRawResponse(String rawResponse) { this.rawResponse = rawResponse; }
+    public String getIdempotencyKey() { return idempotencyKey; }
+    public void setIdempotencyKey(String idempotencyKey) { this.idempotencyKey = idempotencyKey; }
 
     public LocalDateTime getCreatedAt() { return createdAt; }
     public void setCreatedAt(LocalDateTime createdAt) { this.createdAt = createdAt; }

@@ -41,12 +41,16 @@ import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Optional;
 import java.util.UUID;
 
 @Service
 public class PaymentServiceImpl implements PaymentService {
 
     private static final Logger log = LoggerFactory.getLogger(PaymentServiceImpl.class);
+
+    /** Same as the payments.idempotency_key column length. */
+    private static final int MAX_IDEMPOTENCY_KEY_LENGTH = 100;
 
     private final PaymentRepository paymentRepository;
     private final OrderRepository orderRepository;
@@ -97,12 +101,29 @@ public class PaymentServiceImpl implements PaymentService {
      *
      * <p>Gateway MOCK completes the payment immediately (demo mode). Real gateways
      * leave the payment PENDING; it becomes SUCCESS later via {@link #handleWebhook}.
+     *
+     * <p>Idempotency: with an Idempotency-Key, a retry returns the payment created by the
+     * first request with that key (the retried body is not compared). Two requests with
+     * the same key at the same moment both miss the lookup; the unique index
+     * uk_payments_user_idempotency_key rejects the second insert, its whole transaction
+     * rolls back and it gets 409, so the order is still created only once.
      */
     @Override
     @Transactional
-    public PaymentResponse initiateCheckout(String userEmail, CheckoutRequest request) {
+    public PaymentResponse initiateCheckout(String userEmail, CheckoutRequest request, String idempotencyKey) {
         AppUser user = appUserRepository.findByEmail(userEmail)
                 .orElseThrow(() -> new ResourceNotFoundException("User not found"));
+
+        String key = normaliseIdempotencyKey(idempotencyKey);
+        if (key != null) {
+            Optional<Payment> earlier = paymentRepository.findByUserIdAndIdempotencyKey(user.getId(), key);
+            if (earlier.isPresent()) {
+                log.info("Checkout retried with an already used idempotency key; returning payment {}",
+                        earlier.get().getTransactionId());
+                return PaymentResponse.fromEntity(earlier.get());
+            }
+        }
+
         List<Book> books = loadPurchasableBooks(request.getBookIds());
         String gateway = resolveGateway(request.getPaymentGateway());
 
@@ -117,6 +138,12 @@ public class PaymentServiceImpl implements PaymentService {
         Payment payment = new Payment(user, gateway, transactionId, totalAmount, "INR", "PENDING");
         payment.setOrder(order);
         payment.setPaymentIntentId("pi_" + UUID.randomUUID().toString().replace("-", "").substring(0, 24));
+        payment.setIdempotencyKey(key);
+        if (key != null) {
+            // Insert now: a parallel request with the same key fails here, before any sale
+            // is counted or a receipt email is sent.
+            payment = paymentRepository.saveAndFlush(payment);
+        }
 
         if ("MOCK".equalsIgnoreCase(gateway)) {
             completeMockPayment(payment, order, books, user);
@@ -126,6 +153,19 @@ public class PaymentServiceImpl implements PaymentService {
         log.info("Checkout initiated for user {} with order {} and payment {}",
                 userEmail, order.getOrderNumber(), transactionId);
         return PaymentResponse.fromEntity(savedPayment);
+    }
+
+    /** Blank means "no key"; keys longer than the column are rejected with 400. */
+    private String normaliseIdempotencyKey(String idempotencyKey) {
+        if (idempotencyKey == null || idempotencyKey.isBlank()) {
+            return null;
+        }
+        String key = idempotencyKey.trim();
+        if (key.length() > MAX_IDEMPOTENCY_KEY_LENGTH) {
+            throw new IllegalArgumentException(
+                    "Idempotency-Key must be at most " + MAX_IDEMPOTENCY_KEY_LENGTH + " characters");
+        }
+        return key;
     }
 
     /**

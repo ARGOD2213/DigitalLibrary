@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Container,
   Grid,
@@ -34,6 +34,7 @@ export const BookDetailPage = () => {
   const [book, setBook] = useState(null);
   const [reviews, setReviews] = useState([]);
   const [loading, setLoading] = useState(true);
+  const checkoutKey = useRef(null);
   const [isFav, setIsFav] = useState(false);
   const [newRating, setNewRating] = useState(5);
   const [newComment, setNewComment] = useState('');
@@ -100,11 +101,19 @@ export const BookDetailPage = () => {
 
   const handleCheckout = async () => {
     if (!isAuthenticated) return navigate('/login');
+    // One key per purchase attempt: a double click or a retry after a network error
+    // sends the same key, and the backend returns the first payment instead of a new order.
+    if (!checkoutKey.current) {
+      checkoutKey.current = window.crypto?.randomUUID?.()
+        ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    }
     try {
-      const res = await api.post('/payments/checkout', {
-        bookIds: [parseInt(id, 10)],
-        paymentGateway: 'MOCK',
-      });
+      const res = await api.post(
+        '/payments/checkout',
+        { bookIds: [parseInt(id, 10)], paymentGateway: 'MOCK' },
+        { headers: { 'Idempotency-Key': checkoutKey.current } },
+      );
+      checkoutKey.current = null;
       alert(`Payment successful! Order Number: ${res.data.data.orderNumber}`);
       navigate('/dashboard');
     } catch (err) {

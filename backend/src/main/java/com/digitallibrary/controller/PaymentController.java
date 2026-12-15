@@ -29,8 +29,9 @@ public class PaymentController {
     @Audited(action = "PAYMENT_CHECKOUT", entity = "Payment")
     public ResponseEntity<ApiResponse<PaymentResponse>> checkout(
             @Valid @RequestBody CheckoutRequest request,
+            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
             Principal principal) {
-        PaymentResponse payment = paymentService.initiateCheckout(principal.getName(), request);
+        PaymentResponse payment = paymentService.initiateCheckout(principal.getName(), request, idempotencyKey);
         return ResponseEntity.status(HttpStatus.CREATED)
                 .body(ApiResponse.success("Checkout initiated successfully", payment));
     }

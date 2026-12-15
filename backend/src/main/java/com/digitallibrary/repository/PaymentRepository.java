@@ -26,4 +26,7 @@ public interface PaymentRepository extends JpaRepository<Payment, Long> {
     Optional<Payment> findByTransactionIdForUpdate(@Param("transactionId") String transactionId);
 
     Page<Payment> findByUserId(Long userId, Pageable pageable);
+
+    /** The earlier checkout this user made with the same Idempotency-Key, if any. */
+    Optional<Payment> findByUserIdAndIdempotencyKey(Long userId, String idempotencyKey);
 }
