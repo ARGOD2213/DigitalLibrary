@@ -95,7 +95,10 @@ public class SubscriptionServiceImpl implements SubscriptionService {
             UserSubscription oldSubscription = existingActive.get();
             oldSubscription.setStatus("CANCELLED");
             oldSubscription.setEndDate(LocalDateTime.now());
-            userSubscriptionRepository.save(oldSubscription);
+            // saveAndFlush, not save: the UPDATE must reach the database before the INSERT
+            // below, otherwise the unique index uk_one_active_subscription_per_user would
+            // still see the old row as ACTIVE and reject the new one.
+            userSubscriptionRepository.saveAndFlush(oldSubscription);
         }
 
         LocalDateTime startDate = LocalDateTime.now();

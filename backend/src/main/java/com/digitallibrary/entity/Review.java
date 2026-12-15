@@ -6,7 +6,9 @@ import jakarta.validation.constraints.Min;
 import java.time.LocalDateTime;
 
 @Entity
-@Table(name = "reviews")
+@Table(name = "reviews", uniqueConstraints = {
+    @UniqueConstraint(name = "uk_user_book_review", columnNames = {"user_id", "book_id"})
+})
 public class Review {
 
     @Id
