@@ -3,11 +3,13 @@ package com.digitallibrary.controller;
 import com.digitallibrary.audit.Audited;
 import com.digitallibrary.dto.*;
 import com.digitallibrary.entity.AppUser;
-import com.digitallibrary.entity.RefreshToken;
 import com.digitallibrary.repository.AppUserRepository;
 import com.digitallibrary.security.CustomUserDetailsService;
 import com.digitallibrary.security.JwtService;
 import com.digitallibrary.service.RefreshTokenService;
+import com.digitallibrary.service.RefreshTokenService.IssuedRefreshToken;
+import org.springframework.security.access.prepost.PreAuthorize;
+import java.security.Principal;
 import jakarta.validation.Valid;
 import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
@@ -80,29 +82,50 @@ public class AuthController {
         String accessToken = jwtService.generateToken(userDetails);
         AppUser appUser = appUserRepository.findByEmail(userDetails.getUsername()).orElseThrow();
 
-        RefreshToken refreshToken = refreshTokenService.createRefreshToken(appUser);
+        IssuedRefreshToken refreshToken = refreshTokenService.createRefreshToken(appUser);
 
         return ApiResponse.success("Login successful",
-                new AuthResponse(accessToken, refreshToken.getToken(), UserResponse.fromEntity(appUser)));
+                new AuthResponse(accessToken, refreshToken.rawToken(), UserResponse.fromEntity(appUser)));
     }
 
     @PostMapping("/refresh")
     public ApiResponse<TokenRefreshResponse> refreshToken(@Valid @RequestBody TokenRefreshRequest request) {
-        RefreshToken newRefreshToken = refreshTokenService.rotateRefreshToken(request.getRefreshToken());
-        AppUser user = newRefreshToken.getUser();
+        IssuedRefreshToken rotated = refreshTokenService.rotateRefreshToken(request.getRefreshToken());
+        AppUser user = rotated.user();
+        if (!user.isActive()) {
+            refreshTokenService.revokeUserTokens(user.getId());
+            throw new com.digitallibrary.exception.AuthenticationException("Account is disabled.");
+        }
 
         UserDetails userDetails = userDetailsService.loadUserByUsername(user.getEmail());
         String newAccessToken = jwtService.generateToken(userDetails);
 
         return ApiResponse.success("Token refreshed successfully",
-                new TokenRefreshResponse(newAccessToken, newRefreshToken.getToken()));
+                new TokenRefreshResponse(newAccessToken, rotated.rawToken()));
     }
 
+    /**
+     * Ends this device's session by revoking the refresh-token family. Always answers
+     * 200 so the endpoint cannot be used to probe which tokens exist. The short-lived
+     * access token stays valid until it expires (stateless JWT trade-off).
+     */
     @PostMapping("/logout")
+    @Audited(action = "USER_LOGOUT", entity = "User")
     public ApiResponse<String> logout(@RequestBody(required = false) LogoutRequest request) {
         if (request != null && request.getRefreshToken() != null) {
-            refreshTokenService.revokeToken(request.getRefreshToken());
+            refreshTokenService.logout(request.getRefreshToken());
         }
         return ApiResponse.success("Logout successful", "Session ended");
+    }
+
+    /** Ends every session of the calling user, e.g. after a password change or lost device. */
+    @PostMapping("/logout-all")
+    @PreAuthorize("isAuthenticated()")
+    @Audited(action = "USER_LOGOUT_ALL", entity = "User")
+    public ApiResponse<String> logoutAll(Principal principal) {
+        AppUser user = appUserRepository.findByEmail(principal.getName())
+                .orElseThrow(() -> new com.digitallibrary.exception.AuthenticationException("Unknown user"));
+        int revoked = refreshTokenService.revokeUserTokens(user.getId());
+        return ApiResponse.success("All sessions ended", revoked + " session token(s) revoked");
     }
 }

@@ -84,7 +84,7 @@ public class LibraryEngagementServiceImpl implements LibraryEngagementService {
         Review review = reviewRepository.findById(reviewId)
                 .orElseThrow(() -> new ResourceNotFoundException("Review not found"));
         if (!review.getUser().getId().equals(user.getId())) {
-            throw new IllegalStateException("You can only delete your own reviews");
+            throw new com.digitallibrary.exception.ForbiddenException("You can only delete your own reviews");
         }
         reviewRepository.delete(review);
         updateBookAverageRating(review.getBook());
